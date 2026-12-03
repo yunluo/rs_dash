@@ -1,4 +1,4 @@
 /target
-db/
-log/
-Config.ini
+/db/
+/log/
+/Config.ini
