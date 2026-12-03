@@ -78,7 +78,7 @@ pub fn builtin_commands() -> Vec<Command> {
         cmd("上传日志(软件)", "cmd:py_agent|upload_log", &[]),
         cmd("上传配置", "cmd:py_agent|upload_config", &[]),
         cmd("下载配置", "cmd:py_agent|download_config", &[]),
-        cmd("炕巷配置", "cmd:kaoxiang|agent_config|get|PATH|log_dir", &[]),
+        cmd("agent_config - 操作配置", "cmd:kaoxiang|agent_config|get|PATH|log_dir", &[]),
     ]
 }
 
