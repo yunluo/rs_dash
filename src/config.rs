@@ -24,7 +24,7 @@ impl Default for AppConfig {
     }
 }
 
-/// 读 Config.ini；UTF-8 BOM 兼容；eqpid/ftp_log_path 小写规范化并回写（尽力而为）
+/// 读 Config.ini；UTF-8 BOM 兼容；eqpid/ftp_log_path 小写规范化；eqpid 小写化后回写（仅在确有变化时，尽力而为）
 pub fn load_config(path: &Path) -> AppConfig {
     let mut cfg = AppConfig::default();
     let bytes = match std::fs::read(path) {
@@ -44,12 +44,14 @@ pub fn load_config(path: &Path) -> AppConfig {
     }
     if let Some(v) = ini.section(Some("INFO")).and_then(|s| s.get("eqpid")) {
         cfg.eqpid = v.to_lowercase();
-        // 回写小写（尽力而为，失败不影响启动）
-        if let Ok(mut w) = Ini::load_from_str(&text) {
-            if let Some(s) = w.section_mut(Some("INFO")) {
-                s.insert("eqpid", cfg.eqpid.clone());
+        // 回写小写：仅在确有变化时执行（对齐 mqtt_dash，steady-state 文件不被重写）
+        if cfg.eqpid != v {
+            if let Ok(mut w) = Ini::load_from_str(&text) {
+                if let Some(s) = w.section_mut(Some("INFO")) {
+                    s.insert("eqpid", cfg.eqpid.clone());
+                }
+                let _ = w.write_to_file_opt(path, ini::WriteOption::default());
             }
-            let _ = w.write_to_file_opt(path, ini::WriteOption::default());
         }
     }
     if let Some(v) = ini.section(Some("PATH")).and_then(|s| s.get("ftp_log_path")) {
@@ -88,5 +90,32 @@ mod tests {
         let cfg = load_config(std::path::Path::new("Z:/nope/Config.ini"));
         assert_eq!(cfg.appid, "rs_dash");
         assert_eq!(cfg.eqpid, "test");
+    }
+
+    #[test]
+    fn no_rewrite_when_eqpid_already_lowercase() {
+        let dir = std::env::temp_dir().join("rs_dash_test_config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Config_stable.ini");
+        std::fs::write(&path, "[INFO]\r\nappid = rs_dash\r\neqpid = ha01_cxj_01\r\n[PATH]\r\nftp_log_path = /pypi/log/ha01\r\n; comment\r\n[DATA]\r\nx = y\r\n").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.eqpid, "ha01_cxj_01");
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after); // steady-state 不重写
+    }
+
+    #[test]
+    fn rewrite_preserves_other_sections() {
+        let dir = std::env::temp_dir().join("rs_dash_test_config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Config_rewrite.ini");
+        std::fs::write(&path, "[INFO]\r\nappid = rs_dash\r\neqpid = HA01\r\n[DATA]\r\nx = y\r\n").unwrap();
+        let cfg = load_config(&path);
+        assert_eq!(cfg.eqpid, "ha01");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("[DATA]"), "其他 section 必须保留");
+        assert!(after.contains("x = y") || after.contains("x=y"), "DATA 键值必须保留");
+        assert!(after.contains("ha01"), "eqpid 已回写为小写");
     }
 }

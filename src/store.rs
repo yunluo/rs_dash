@@ -20,7 +20,15 @@ pub fn save_topic_history(path: &Path, history: &[String]) -> anyhow::Result<()>
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    Ok(std::fs::write(path, serde_json::to_string_pretty(history)?)?)
+    match serde_json::to_string_pretty(history).map_err(|e| anyhow::anyhow!(e)).and_then(|json| {
+        std::fs::write(path, json).map_err(|e| anyhow::anyhow!(e))
+    }) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            log::warn!("保存 topic_history.json 失败: {e}");
+            Err(e)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -47,7 +55,15 @@ impl SubscribeConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        Ok(std::fs::write(path, serde_json::to_string_pretty(self)?)?)
+        match serde_json::to_string_pretty(self).map_err(|e| anyhow::anyhow!(e)).and_then(|json| {
+            std::fs::write(path, json).map_err(|e| anyhow::anyhow!(e))
+        }) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log::warn!("保存 subscribe_config.json 失败: {e}");
+                Err(e)
+            }
+        }
     }
 }
 
@@ -96,6 +112,18 @@ mod tests {
         let cfg = SubscribeConfig::load(&path);
         assert!(!cfg.subscribe_all);
         assert!(cfg.subscribe_result); // 对齐 mqtt_dash 运行值
+        SubscribeConfig { subscribe_all: true, subscribe_result: false }.save(&path).unwrap();
+        let cfg = SubscribeConfig::load(&path);
+        assert!(cfg.subscribe_all && !cfg.subscribe_result);
+    }
+
+    #[test]
+    fn subscribe_config_save_overwrites_cleanly() {
+        let dir = std::env::temp_dir().join("rs_dash_test_store");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("subscribe_config_overwrite.json");
+        let _ = std::fs::remove_file(&path);
+        SubscribeConfig::default().save(&path).unwrap();
         SubscribeConfig { subscribe_all: true, subscribe_result: false }.save(&path).unwrap();
         let cfg = SubscribeConfig::load(&path);
         assert!(cfg.subscribe_all && !cfg.subscribe_result);
