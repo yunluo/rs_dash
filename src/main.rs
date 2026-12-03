@@ -1,4 +1,5 @@
 mod commands;
+mod discovery;
 mod echo_filter;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
