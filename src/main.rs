@@ -1,3 +1,5 @@
+mod echo_filter;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::*;
