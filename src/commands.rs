@@ -94,23 +94,38 @@ pub fn substitute(payload: &str, values: &HashMap<String, String>) -> String {
 /// delete_file 防误删：参数等于受保护目录本身（归一化后）时返回 true
 pub fn is_protected_dir(path: &str) -> bool {
     const BLOCKLIST: [&str; 9] = [
-        "c:/pyapp", "d:/pyapp", "c:/", "c:/windows", "c:/windows/system32",
+        "c:/pyapp", "d:/pyapp", "c:", "c:/windows", "c:/windows/system32",
         "c:/program files", "c:/program files (x86)", "c:/programdata", "c:/users",
     ];
+    // 归一化：反斜杠→斜杠、小写、折叠连续斜杠、去掉 "." 段（含结尾的 "."），
+    // ".." 不折叠（视为非受保护目录本身的写法，交给调用方拦截提示）
     let norm = path.replace('\\', "/").to_lowercase();
-    let norm = norm.trim_end_matches('/');
-    let norm = if norm.is_empty() { "/" } else { norm };
-    BLOCKLIST.iter().any(|b| {
-        let b = b.trim_end_matches('/');
-        let b = if b.is_empty() { "/" } else { b };
-        norm == b
-    })
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            s => segs.push(s),
+        }
+    }
+    // 根形式 "C:"/"C:/" 归一为 "c:"（无空段可加）；带子路径时以 "/" 连接
+    let norm = if segs.is_empty() {
+        String::new()
+    } else {
+        segs.join("/")
+    };
+    BLOCKLIST.iter().any(|b| norm == *b)
 }
 
 /// 读 db/commands.json；缺省/空/损坏 → 回落内置 31 条
 pub fn load_commands(path: &Path) -> Vec<Command> {
     match std::fs::read(path) {
-        Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_else(|_| builtin_commands()),
+        Ok(bytes) if !bytes.is_empty() => match serde_json::from_slice(&bytes) {
+            Ok(cmds) => cmds,
+            Err(e) => {
+                log::warn!("commands.json 解析失败，回落内置命令: {e}");
+                builtin_commands()
+            }
+        },
         _ => builtin_commands(),
     }
 }
@@ -167,6 +182,26 @@ mod tests {
         assert!(!is_protected_dir("C:\\Windows\\System32\\drivers")); // 子路径放行
         assert!(!is_protected_dir("C:\\Windows\\notepad.exe"));
         assert!(!is_protected_dir("D:/logs"));
+    }
+
+    #[test]
+    fn protected_dirs_handle_root_and_oblique_forms() {
+        // 根形式（带/不带斜杠）
+        assert!(is_protected_dir("C:"));
+        assert!(is_protected_dir("C:/"));
+        assert!(is_protected_dir("c:\\"));
+        // 前缀相邻目录不拦截（防止未来改成前缀匹配的回归）
+        assert!(!is_protected_dir("C:/pyapp2"));
+        assert!(!is_protected_dir("D:/pyapp_x"));
+        // 已知加固行为：连续斜杠与 "." 段折叠
+        assert!(is_protected_dir("c://windows"));
+        assert!(is_protected_dir("C:/Windows/."));
+        // ".." 不折叠：视为不同路径，不拦截（由参数对话框提示兜底）
+        assert!(!is_protected_dir("C:/Windows/.."));
+        // substitute 字面量匹配保证：{a} 不误伤 {ab}
+        let mut vals = std::collections::HashMap::new();
+        vals.insert("a".to_string(), "XX".to_string());
+        assert_eq!(substitute("cmd:x|{ab}", &vals), "cmd:x|{ab}");
     }
 
     #[test]
