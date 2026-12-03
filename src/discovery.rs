@@ -88,14 +88,15 @@ pub fn parse_result(topic: &str, payload: &str) -> Option<AgentInfo> {
     let client_id = json.get("client_id")?.as_str()?;
     let (factory, app, group, device) = match seg.as_slice() {
         // rs_agent：群组/设备在主题里
-        [f, a, g, d] => (f.to_string(), app_of(a)?, g.to_string(), d.to_string()),
+        [f, a, g, d] => (factory_of(f)?, app_of(a)?, g.to_string(), d.to_string()),
         // py_agent：群组/设备在 client_id 里
         [f, a] => {
             let (g, d) = client_id.split_once('/')?;
-            (f.to_string(), app_of(a)?, g.to_string(), d.to_string())
+            (factory_of(f)?, app_of(a)?, g.to_string(), d.to_string())
         }
         _ => return None,
     };
+    let factory = factory.to_string();
     Some(AgentInfo {
         topic: format!("{factory}/{}/{group}/{device}", app_of_str(app)),
         factory,
@@ -254,5 +255,40 @@ mod tests {
         assert_eq!(tree.get("ha01").and_then(|g| g.get("g1")).map(|v| v.len()), Some(1));
         p.clear();
         assert!(p.tree().is_empty());
+    }
+
+    #[test]
+    fn parse_result_rejects_unknown_factory() {
+        let payload = r#"{"filename":"cmd:hello","client_id":"g/d"}"#;
+        assert!(parse_result("zzz/py_agent/result", payload).is_none());
+        assert!(parse_result("weird/rs_agent/g/d/result", payload).is_none());
+    }
+
+    #[test]
+    fn mixed_shape_dedup_and_total() {
+        let mut p = DiscoveryParser::new();
+        // 同一设备：live 路径先到，py result 后到 → 去重为一条
+        assert!(p.on_message("ha01/py_agent/ha01_cxj/ha01_cxj_01_10.89.112.187", ""));
+        assert!(!p.on_message("ha01/py_agent/result", PY_RESULT));
+        assert!(p.on_message("ha01/rs_agent/g1/d_10.0.0.2/result", RS_RESULT));
+        assert_eq!(p.total(), 2);
+        let tree = p.tree();
+        assert_eq!(
+            tree.get("ha01").map(|g| g.values().map(|v| v.len()).sum::<usize>()),
+            Some(2)
+        );
+        p.clear();
+        assert_eq!(p.total(), 0);
+    }
+
+    #[test]
+    fn parse_result_rejects_bad_shapes() {
+        let payload = r#"{"filename":"cmd:hello","client_id":"nodevice"}"#;
+        // client_id 无 "/"（py 分支拒绝）
+        assert!(parse_result("ha01/py_agent/result", payload).is_none());
+        // 3 段 / 5 段 result 主题（两个分支都拒绝）
+        let ok_payload = r#"{"filename":"cmd:hello","client_id":"g/d"}"#;
+        assert!(parse_result("ha01/rs_agent/g/result", ok_payload).is_none());
+        assert!(parse_result("ha01/rs_agent/a/b/c/result", ok_payload).is_none());
     }
 }
