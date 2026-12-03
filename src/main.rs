@@ -1,7 +1,9 @@
+mod bridge;
 mod commands;
 mod config;
 mod discovery;
 mod echo_filter;
+mod state;
 mod store;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
