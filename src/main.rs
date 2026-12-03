@@ -1,6 +1,8 @@
 mod commands;
+mod config;
 mod discovery;
 mod echo_filter;
+mod store;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
