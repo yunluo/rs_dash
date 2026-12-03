@@ -3,6 +3,12 @@ use std::time::{Duration, Instant};
 
 const TTL: Duration = Duration::from_secs(2);
 
+/// 发布回声抑制：2s 内同 topic+payload 的消息不再写入日志（发布本身照常进行）。
+/// 调用模式（见 state.rs 的 publish/receive 路径）：
+///   let suppressed = echo.suppressed(&t, &p); // 先查
+///   echo.mark(&t, &p);                        // 无论结果都标记
+///   if !suppressed { /* 写日志 */ }
+/// `mark` 会顺带清理过期记录；`suppressed` 只读不过滤存储。
 pub struct EchoFilter {
     entries: VecDeque<(String, String, Instant)>,
 }
