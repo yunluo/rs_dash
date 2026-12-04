@@ -40,27 +40,39 @@ impl MqttHandle {
     }
 
     pub fn connect(&self, p: ConnParams) {
-        let _ = self.tx.send_blocking(MqttRequest::Connect(p));
+        if let Err(e) = self.tx.send_blocking(MqttRequest::Connect(p)) {
+            log::warn!("mqtt 请求被丢弃（通道已关闭）: {e}");
+        }
     }
 
     pub fn disconnect(&self) {
-        let _ = self.tx.send_blocking(MqttRequest::Disconnect);
+        if let Err(e) = self.tx.send_blocking(MqttRequest::Disconnect) {
+            log::warn!("mqtt 请求被丢弃（通道已关闭）: {e}");
+        }
     }
 
     pub fn publish(&self, topic: String, payload: String) {
-        let _ = self.tx.send_blocking(MqttRequest::Publish { topic, payload });
+        if let Err(e) = self.tx.send_blocking(MqttRequest::Publish { topic, payload }) {
+            log::warn!("mqtt 请求被丢弃（通道已关闭）: {e}");
+        }
     }
 
     pub fn subscribe(&self, topic: String, qos: u8) {
-        let _ = self.tx.send_blocking(MqttRequest::Subscribe { topic, qos });
+        if let Err(e) = self.tx.send_blocking(MqttRequest::Subscribe { topic, qos }) {
+            log::warn!("mqtt 请求被丢弃（通道已关闭）: {e}");
+        }
     }
 
     pub fn unsubscribe(&self, topic: String) {
-        let _ = self.tx.send_blocking(MqttRequest::Unsubscribe { topic });
+        if let Err(e) = self.tx.send_blocking(MqttRequest::Unsubscribe { topic }) {
+            log::warn!("mqtt 请求被丢弃（通道已关闭）: {e}");
+        }
     }
 
     pub fn rediscover(&self) {
-        let _ = self.tx.send_blocking(MqttRequest::Rediscover);
+        if let Err(e) = self.tx.send_blocking(MqttRequest::Rediscover) {
+            log::warn!("mqtt 请求被丢弃（通道已关闭）: {e}");
+        }
     }
 }
 

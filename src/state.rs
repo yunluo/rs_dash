@@ -132,9 +132,8 @@ impl AppState {
         }
     }
 
-    /// 每秒消息速率（5s 窗口均值）
-    pub fn rate_per_sec(&mut self) -> u64 {
-        self.prune_rate();
+    /// 每秒消息速率（5s 窗口均值；窗口剪枝由 1s 定时器的 prune_rate 负责）
+    pub fn rate_per_sec(&self) -> u64 {
         self.rate.len() as u64 / 5
     }
 
@@ -149,6 +148,11 @@ impl AppState {
         }
         self.payload_history.insert(0, payload);
         self.payload_history.truncate(MAX_PAYLOAD_HISTORY);
+    }
+
+    /// 取走草稿（一次性；publish_bar 是唯一消费者，需在 state.update 内调用）
+    pub fn take_draft(&mut self) -> Option<DraftFill> {
+        self.draft.take()
     }
 }
 
@@ -177,12 +181,26 @@ mod tests {
     }
 
     #[test]
-    fn rate_counts_only_last_5s() {
+    fn prune_rate_drops_stale() {
         let mut s = AppState::new_for_test();
-        s.push_entry("t".into(), "p".into(), 0, false);
-        // 注入 6 秒前的时间戳
-        s.rate.push_front(std::time::Instant::now() - std::time::Duration::from_secs(6));
-        assert_eq!(s.rate_per_sec(), 0); // 旧窗口被剪掉，仅剩 1 条 / 5s = 0
+        // 注入 6 条 6 秒前的过期记录 + 8 条新鲜记录
+        for _ in 0..6 {
+            s.rate.push_back(std::time::Instant::now() - std::time::Duration::from_secs(6));
+        }
+        for _ in 0..8 {
+            s.rate.push_back(std::time::Instant::now());
+        }
+        s.prune_rate();
+        assert_eq!(s.rate.len(), 8);
+    }
+
+    #[test]
+    fn rate_per_sec_is_floor_of_window_count() {
+        let mut s = AppState::new_for_test();
+        for _ in 0..8 {
+            s.rate.push_back(std::time::Instant::now());
+        }
+        assert_eq!(s.rate_per_sec(), 1); // 8/5 向下取整，区别于未剪枝的 14/5=2
     }
 
     #[test]
