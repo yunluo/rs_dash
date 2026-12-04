@@ -22,9 +22,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn reset(&mut self) {
+    /// 重置**连接**相关状态；`subs` 跨连接持久化（启动预设的 `#`、手动订阅在断开/重连后保留）。
+    fn reset_connection(&mut self) {
         self.connected = false;
-        self.subs.clear();
         self.failure_reported = false;
     }
 }
@@ -74,7 +74,7 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     }
                     opts.set_clean_session(true);
                     let (c, el) = AsyncClient::new(opts, CLIENT_CAP);
-                    shared.lock().unwrap().reset();
+                    shared.lock().unwrap().reset_connection();
                     client = Some(c.clone());
                     let _ = ev_tx.send(MqttEvent::Connecting).await;
                     // 事件循环独立任务：永不因请求处理被 cancel，避免半包写入被中断。
@@ -94,7 +94,7 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                         h.abort();
                     }
                     client = None;
-                    shared.lock().unwrap().reset();
+                    shared.lock().unwrap().reset_connection();
                     let _ = ev_tx.send(MqttEvent::Disconnected).await;
                 }
                 MqttRequest::Publish { topic, payload } => {
@@ -259,6 +259,19 @@ mod tests {
     fn to_qos_clamps_invalid_levels_to_at_most_once() {
         assert_eq!(to_qos(3), QoS::AtMostOnce);
         assert_eq!(to_qos(255), QoS::AtMostOnce);
+    }
+
+    /// 断开/重连时订阅集合必须保留（启动预设的 `#`、手动订阅不能被 Connect 清空）。
+    #[test]
+    fn reset_connection_keeps_subscriptions() {
+        let mut s = Shared::default();
+        s.subs.insert("#".to_string(), 0);
+        s.connected = true;
+        s.failure_reported = true;
+        s.reset_connection();
+        assert!(!s.connected);
+        assert!(!s.failure_reported);
+        assert!(s.subs.contains_key("#"));
     }
 
     /// 请求通道关闭（UI 退出）→ worker 发出 Disconnected 后线程退出、事件通道关闭。
