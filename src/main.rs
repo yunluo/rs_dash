@@ -159,10 +159,18 @@ fn main() {
                             cx,
                         )
                     });
+                    let log = cx.new(|cx| {
+                        widgets::message_log::MessageLogView::new(
+                            app_state.clone(),
+                            window,
+                            cx,
+                        )
+                    });
                     cx.new(|_| RootView {
                         state: app_state.clone(),
                         mqtt: mqtt.clone(),
                         status,
+                        log,
                         pubbar,
                     })
                 },

@@ -1,0 +1,573 @@
+use crate::state::AppState;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq)]
+enum DirFilter {
+    All,
+    Received,
+    Sent,
+}
+
+pub struct MessageLogView {
+    state: gpui::Entity<AppState>,
+    search: gpui::Entity<InputState>,
+    dir: DirFilter,
+    /// 筛选模式（true=隐藏不匹配；false=高亮+导航）
+    filter_mode: bool,
+    /// 高亮模式下的当前匹配序号（对全部匹配计数）
+    nav_index: usize,
+    autoscroll: bool,
+    json_fmt: bool,
+    font_size: f32,
+    list: ListState,
+    /// 可见集合签名，变化时 reset 列表状态
+    last_sig: Option<u64>,
+}
+
+impl MessageLogView {
+    pub fn new(state: gpui::Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("筛选 Payload…")
+                .clean_on_escape()
+        });
+
+        let list = ListState::new(0, ListAlignment::Top, px(300.));
+
+        // 搜索词变化：重置高亮导航
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.nav_index = 0;
+                cx.notify();
+            }
+        })
+        .detach();
+
+        // 日志/过滤状态变化触发重绘
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+
+        Self {
+            state,
+            search,
+            dir: DirFilter::All,
+            filter_mode: true,
+            nav_index: 0,
+            autoscroll: true,
+            json_fmt: false,
+            font_size: 12.,
+            list,
+            last_sig: None,
+        }
+    }
+
+    fn filter_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        d: DirFilter,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.dir == d;
+        let view = cx.entity();
+        Button::new(id)
+            .label(label)
+            .xsmall()
+            .when(active, |b| b.primary())
+            .when(!active, |b| b.ghost())
+            .on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.dir = d;
+                    this.nav_index = 0;
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+}
+
+/// 大小写不敏感查找，返回 (start, end) 字节区间（保证落在 UTF-8 边界）。
+/// 大小写折叠改变字节长度时退化为大小写敏感查找，避免越界。
+fn find_ranges(text: &str, q: &str) -> Vec<(usize, usize)> {
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let lower = text.to_lowercase();
+    let ql = q.to_lowercase();
+    if lower.len() != text.len() {
+        return text
+            .match_indices(q)
+            .map(|(i, m)| (i, i + m.len()))
+            .collect();
+    }
+    lower
+        .match_indices(&ql)
+        .map(|(i, m)| (i, i + m.len()))
+        .collect()
+}
+
+fn entry_signature(
+    dir: DirFilter,
+    filter_mode: bool,
+    query: &str,
+    total: usize,
+    first_id: Option<u64>,
+    last_id: Option<u64>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    (dir as u8).hash(&mut h);
+    filter_mode.hash(&mut h);
+    query.hash(&mut h);
+    total.hash(&mut h);
+    first_id.hash(&mut h);
+    last_id.hash(&mut h);
+    h.finish()
+}
+
+fn pretty_json(payload: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| payload.to_string())
+}
+
+/// 分隔线宽度（与 py 版 `"─" * 50` 一致）
+const SEPARATOR_WIDTH: usize = 50;
+
+/// 与 py 版一致的整块文本：
+/// ```text
+/// [2026-12-04 12:00:00] → smoke/log
+/// payload...
+/// ──────────────────────────────────────────────────
+/// ```
+/// 返回 (整块文本, payload 在整块中的起始字节偏移)。
+fn format_block(time: &str, arrow: &str, topic: &str, payload: &str) -> (String, usize) {
+    let header = format!("[{time}] {arrow} {topic}");
+    let offset = header.len() + 1; // 头部行 + '\n'
+    let block = format!("{header}\n{payload}\n{}", "─".repeat(SEPARATOR_WIDTH));
+    (block, offset)
+}
+
+impl Render for MessageLogView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 只在该块内持有 AppState 读借用，结束后再可变借用 cx 注册回调
+        struct Prepared {
+            total: usize,
+            visible: Rc<Vec<usize>>,
+            starts: Rc<Vec<usize>>,
+            counts: Rc<Vec<usize>>,
+            current_match: Option<usize>,
+            count_text: String,
+            hl_query: Option<Rc<str>>,
+        }
+        let prep = {
+            let s = self.state.read(cx);
+            let query = self.search.read(cx).value().trim().to_string();
+            let ql = query.to_lowercase();
+
+            let visible: Vec<usize> = s
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| match self.dir {
+                    DirFilter::All => true,
+                    DirFilter::Received => !e.sent,
+                    DirFilter::Sent => e.sent,
+                })
+                .filter(|(_, e)| {
+                    if self.filter_mode && !ql.is_empty() {
+                        e.payload.to_lowercase().contains(&ql)
+                    } else {
+                        true
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            let total = s.entries.len();
+            let first_id = s.entries.front().map(|e| e.id);
+            let last_id = s.entries.back().map(|e| e.id);
+            let sig = entry_signature(
+                self.dir,
+                self.filter_mode,
+                &query,
+                total,
+                first_id,
+                last_id,
+            );
+
+            // 列表项集合变化时重置；关闭自动滚动时保留原逻辑位置
+            if self.last_sig != Some(sig) {
+                let top = self.list.logical_scroll_top();
+                self.list.reset(visible.len());
+                if self.autoscroll {
+                    self.list.scroll_to_end();
+                } else {
+                    self.list.scroll_to(top);
+                }
+                self.last_sig = Some(sig);
+            }
+
+            // 计数/起点（高亮模式用）
+            let counts: Rc<Vec<usize>>;
+            let starts: Rc<Vec<usize>>;
+            let mut total_matches = 0usize;
+            if !self.filter_mode && !ql.is_empty() {
+                let mut c = Vec::with_capacity(visible.len());
+                let mut st = Vec::with_capacity(visible.len());
+                for &ei in &visible {
+                    st.push(total_matches);
+                    let n = find_ranges(&s.entries[ei].payload, &ql).len();
+                    c.push(n);
+                    total_matches += n;
+                }
+                counts = Rc::new(c);
+                starts = Rc::new(st);
+            } else {
+                counts = Rc::new(vec![0usize; visible.len()]);
+                starts = Rc::new(vec![0usize; visible.len()]);
+            }
+
+            let current_match = if total_matches > 0 {
+                Some(self.nav_index % total_matches)
+            } else {
+                None
+            };
+            let visible_count = visible.len();
+            let count_text = if ql.is_empty() {
+                String::new()
+            } else if self.filter_mode {
+                format!("筛选: {visible_count} 条")
+            } else {
+                let cur = current_match.map(|c| c + 1).unwrap_or(0);
+                format!("{cur}/{total_matches} 个匹配")
+            };
+
+            // 存到局部结构以便列表闭包重用
+            Prepared {
+                total,
+                visible: Rc::new(visible),
+                starts,
+                counts,
+                current_match,
+                count_text,
+                hl_query: if !self.filter_mode && !ql.is_empty() {
+                    Some(Rc::from(ql.as_str()))
+                } else {
+                    None
+                },
+            }
+        };
+
+        let visible_count = prep.visible.len();
+        let view = cx.entity();
+        let filter_mode = self.filter_mode;
+        let autoscroll = self.autoscroll;
+        let json_fmt = self.json_fmt;
+        let font = self.font_size;
+        let nav_current = prep.current_match;
+        let state_for_list = self.state.clone();
+        let starts = prep.starts.clone();
+        let counts = prep.counts.clone();
+        let hl_query = prep.hl_query.clone();
+        let visible = prep.visible.clone();
+        let count_text = prep.count_text.clone();
+        let total = prep.total;
+        let hl_bg = rgb(0xFFFF00);
+        let hl_active = rgb(0xFF8C00);
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let nav_view = cx.entity();
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            // 工具栏
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .child(self.filter_btn("f-all", "所有消息", DirFilter::All, cx))
+                    .child(self.filter_btn("f-recv", "已接收", DirFilter::Received, cx))
+                    .child(self.filter_btn("f-sent", "已发送", DirFilter::Sent, cx))
+                    .child(
+                        Input::new(&self.search)
+                            .small()
+                            .w(px(220.))
+                            .prefix(Icon::new(IconName::Search).small()),
+                    )
+                    .child(
+                        Button::new("filter-mode")
+                            .ghost()
+                            .xsmall()
+                            .label(if filter_mode { "筛选" } else { "高亮" })
+                            .when(filter_mode, |b| b.primary())
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.filter_mode = !this.filter_mode;
+                                        this.nav_index = 0;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .when(!count_text.is_empty(), move |bar| {
+                        bar.child(Label::new(count_text.clone())).when(
+                            !filter_mode,
+                            move |bar| {
+                                bar.child(
+                                    Button::new("nav-prev")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("▲")
+                                        .on_click({
+                                            let view = nav_view.clone();
+                                            move |_, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.nav_index =
+                                                        this.nav_index.saturating_sub(1);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new("nav-next")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("▼")
+                                        .on_click({
+                                            let view = nav_view.clone();
+                                            move |_, _, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.nav_index =
+                                                        this.nav_index.saturating_add(1);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                )
+                            },
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Checkbox::new("autoscroll")
+                            .label("自动滚动")
+                            .checked(autoscroll)
+                            .on_change({
+                                let view = view.clone();
+                                move |v, _, cx| {
+                                    let on = *v;
+                                    view.update(cx, |this, cx| {
+                                        this.autoscroll = on;
+                                        if on {
+                                            this.list.scroll_to_end();
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Checkbox::new("json-fmt")
+                            .label("JSON 格式化")
+                            .checked(json_fmt)
+                            .on_change({
+                                let view = view.clone();
+                                move |v, _, cx| {
+                                    let on = *v;
+                                    view.update(cx, |this, cx| {
+                                        this.json_fmt = on;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("font-").ghost().xsmall().label("A-").on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.font_size = (this.font_size - 2.).max(8.);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                    )
+                    .child(Label::new(format!("{font:.0}")))
+                    .child(
+                        Button::new("font+").ghost().xsmall().label("A+").on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.font_size = (this.font_size + 2.).min(24.);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                    )
+                    .child(
+                        Button::new("clear").ghost().xsmall().label("清空日志").on_click({
+                            let state = self.state.clone();
+                            let search = self.search.clone();
+                            move |_, window, cx| {
+                                state.update(cx, |s, cx| {
+                                    s.entries.clear();
+                                    s.next_id = 0;
+                                    cx.notify();
+                                });
+                                search.update(cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                });
+                            }
+                        }),
+                    ),
+            )
+            // 日志主体：变高虚拟列表（payload 可多行）
+            .child(
+                div().flex_1().min_h_0().child(
+                    list(self.list.clone(), move |ix, _, cx| {
+                        let s = state_for_list.read(cx);
+                        let Some(&orig) = visible.get(ix) else {
+                            return div().into_any_element();
+                        };
+                        let Some(e) = s.entries.get(orig) else {
+                            return div().into_any_element();
+                        };
+                        let payload_text = if json_fmt {
+                            pretty_json(&e.payload)
+                        } else {
+                            e.payload.clone()
+                        };
+                        let highlights = if let Some(ref q) = hl_query {
+                            let start = starts.get(ix).copied().unwrap_or(0);
+                            let count = counts.get(ix).copied().unwrap_or(0);
+                            let active_local = nav_current.and_then(|c| {
+                                if c >= start && c < start + count {
+                                    Some(c - start)
+                                } else {
+                                    None
+                                }
+                            });
+                            find_ranges(&payload_text, q)
+                                .into_iter()
+                                .enumerate()
+                                .map(|(n, (a, b))| {
+                                    let bg = if Some(n) == active_local {
+                                        hl_active
+                                    } else {
+                                        hl_bg
+                                    };
+                                    (
+                                        a..b,
+                                        HighlightStyle {
+                                            background_color: Some(bg.into()),
+                                            color: Some(rgb(0x1F2328).into()),
+                                            ..Default::default()
+                                        },
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        };
+                        let arrow = if e.sent { "→" } else { "←" };
+                        // 与 py 版一致：整条消息是一整块同色等宽纯文本
+                        let (block, payload_offset) =
+                            format_block(&e.time, arrow, &e.topic, &payload_text);
+                        let highlights = highlights
+                            .into_iter()
+                            .map(|(r, style)| {
+                                ((r.start + payload_offset)..(r.end + payload_offset), style)
+                            })
+                            .collect::<Vec<_>>();
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .font_family("Consolas")
+                            .text_size(px(font))
+                            .text_color(fg)
+                            .child(StyledText::new(block).with_highlights(highlights))
+                            .into_any_element()
+                    })
+                    .size_full(),
+                ),
+            )            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .text_color(muted)
+                    .child(Label::new(format!("共 {total} 条")))
+                    .child(Label::new(format!("显示 {visible_count} 条"))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_ranges, format_block, pretty_json, SEPARATOR_WIDTH};
+
+    #[test]
+    fn find_ranges_case_insensitive() {
+        assert_eq!(
+            find_ranges("Hello hello HELLO", "hello"),
+            vec![(0, 5), (6, 11), (12, 17)]
+        );
+        assert!(find_ranges("abc", "").is_empty());
+        assert!(find_ranges("abc", "zzz").is_empty());
+    }
+
+    #[test]
+    fn find_ranges_cjk() {
+        let text = "响应结果:成功";
+        let r = find_ranges(text, "成功");
+        assert_eq!(r.len(), 1);
+        assert_eq!(&text[r[0].0..r[0].1], "成功");
+    }
+
+    #[test]
+    fn pretty_json_formatting() {
+        assert_eq!(pretty_json("{\"a\":1}"), "{\n  \"a\": 1\n}");
+        assert_eq!(pretty_json("cmd:hello"), "cmd:hello");
+    }
+
+    #[test]
+    fn format_block_matches_py_layout() {
+        let (block, offset) =
+            format_block("2026-12-04 12:00:00", "→", "smoke/log", "hi");
+        let lines: Vec<&str> = block.lines().collect();
+        // 头部行：与 py 版 "[时间] 方向 主题" 完全一致
+        assert_eq!(lines[0], "[2026-12-04 12:00:00] → smoke/log");
+        assert_eq!(lines[1], "hi");
+        // 分隔线：50 个 ─
+        assert_eq!(lines[2].chars().count(), SEPARATOR_WIDTH);
+        assert!(lines[2].chars().all(|c| c == '─'));
+        // payload 偏移可用于高亮定位
+        assert_eq!(&block[offset..offset + 2], "hi");
+    }
+
+    #[test]
+    fn format_block_offset_is_utf8_safe() {
+        let (block, offset) = format_block("t", "←", "主题/中文", "响应结果");
+        assert!(block.is_char_boundary(offset));
+        assert_eq!(&block[offset..offset + "响应结果".len()], "响应结果");
+    }
+}

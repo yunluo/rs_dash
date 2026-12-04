@@ -9,12 +9,14 @@ pub struct RootView {
     pub state: gpui::Entity<AppState>,
     pub mqtt: MqttHandle,
     pub status: gpui::Entity<crate::widgets::status_bar::StatusBarView>,
+    pub log: gpui::Entity<crate::widgets::message_log::MessageLogView>,
     pub pubbar: gpui::Entity<crate::widgets::publish_bar::PublishBarView>,
 }
 
 impl Render for RootView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
+        let log = self.log.clone();
 
         v_flex()
             .size_full()
@@ -36,7 +38,8 @@ impl Render for RootView {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().flex_1().min_h_0().child("消息日志（Task 11 实现）"))
+                            .h_full()
+                            .child(div().flex_1().min_h_0().child(log))
                             .child(self.pubbar.clone()),
                     ),
             )
