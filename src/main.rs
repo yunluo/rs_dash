@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod discovery;
 mod echo_filter;
+mod mqtt_worker;
 mod state;
 mod store;
 
