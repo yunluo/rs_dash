@@ -1,3 +1,4 @@
+use crate::bridge::MqttHandle;
 use crate::state::AppState;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -6,6 +7,7 @@ use gpui_kit::*;
 
 pub struct RootView {
     pub state: gpui::Entity<AppState>,
+    pub mqtt: MqttHandle,
     pub status: gpui::Entity<crate::widgets::status_bar::StatusBarView>,
 }
 

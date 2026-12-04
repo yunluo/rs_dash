@@ -55,8 +55,8 @@ fn main() {
             });
             let (req_tx, req_rx) = async_channel::unbounded::<MqttRequest>();
             // 保活：Sender 必须存活到进程退出，否则 worker 会立刻收到通道关闭并退出。
-            // Task 8 起由 RootView/StatusBar 持有该句柄。
-            let _mqtt = MqttHandle::new(req_tx);
+            // 由 RootView/StatusBar 持有该句柄。
+            let mqtt = MqttHandle::new(req_tx);
             let events = mqtt_worker::start(req_rx);
 
             // MQTT 事件 → AppState（UI 桥接任务）
@@ -125,7 +125,9 @@ fn main() {
             })
             .detach();
 
-            let status = cx.new(|_| widgets::status_bar::StatusBarView::new());
+            let status = cx.new(|cx| {
+                widgets::status_bar::StatusBarView::new(app_state.clone(), mqtt.clone(), cx)
+            });
             open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -140,6 +142,7 @@ fn main() {
                 |_, cx| {
                     cx.new(|_| RootView {
                         state: app_state.clone(),
+                        mqtt: mqtt.clone(),
                         status,
                     })
                 },
