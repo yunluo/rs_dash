@@ -1,11 +1,33 @@
-use crate::bridge::{MqttEvent, MqttRequest};
+use crate::bridge::{ConnParams, MqttEvent, MqttRequest};
 use crate::discovery;
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const POLL_ERROR_RETRY: Duration = Duration::from_secs(2);
+const CLIENT_CAP: usize = 256;
+
+/// 请求处理任务与 eventloop 任务共享的连接状态。
+///
+/// 使用 `std::sync::Mutex`：临界区极短，且**不跨 await 持锁**（spawn 的 future 必须 Send）。
+#[derive(Default)]
+struct Shared {
+    connected: bool,
+    /// 手动订阅集合（发现主题不入此表，每次 ConnAck 按需补订；`#` 全订时不重复订阅）
+    subs: HashMap<String, u8>,
+    /// 首次连接失败已向 UI 报告过，避免每 2s 重发 Disconnected
+    failure_reported: bool,
+}
+
+impl Shared {
+    fn reset(&mut self) {
+        self.connected = false;
+        self.subs.clear();
+        self.failure_reported = false;
+    }
+}
 
 /// 启动 mqtt 线程，返回事件接收端。panic 兜底：ThreadDead。
 pub fn start(requests: async_channel::Receiver<MqttRequest>) -> async_channel::Receiver<MqttEvent> {
@@ -13,7 +35,8 @@ pub fn start(requests: async_channel::Receiver<MqttRequest>) -> async_channel::R
     std::thread::Builder::new()
         .name("mqtt".to_string())
         .spawn(move || {
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| run(ev_tx.clone(), requests.clone())));
+            let result =
+                std::panic::catch_unwind(AssertUnwindSafe(|| run(ev_tx.clone(), requests)));
             if result.is_err() {
                 log::error!("mqtt 线程 panic");
                 let _ = ev_tx.send_blocking(MqttEvent::ThreadDead);
@@ -29,113 +52,188 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
         .build()
         .expect("tokio runtime");
     rt.block_on(async move {
+        let shared = Arc::new(Mutex::new(Shared::default()));
         let mut client: Option<AsyncClient> = None;
-        let mut eventloop: Option<EventLoop> = None;
-        let mut conn: Option<crate::bridge::ConnParams> = None;
-        let mut connected = false;
-        let mut subs: HashMap<String, u8> = HashMap::new();
+        let mut poll_task: Option<tokio::task::JoinHandle<()>> = None;
 
-        loop {
-            let next_event = async {
-                match eventloop.as_mut() {
-                    Some(el) => el.poll().await,
-                    None => std::future::pending().await,
+        // 请求处理任务：等待请求；所有客户端发送一律用 try_*（同步、非阻塞），
+        // 绝不 await 客户端发送——否则会占满 rumqttc 请求通道后与 eventloop 互锁。
+        while let Ok(req) = requests.recv().await {
+            match req {
+                MqttRequest::Connect(p) => {
+                    if let Some(old) = &client {
+                        let _ = old.try_disconnect();
+                    }
+                    if let Some(h) = poll_task.take() {
+                        h.abort();
+                    }
+                    let mut opts = MqttOptions::new(p.client_id.clone(), p.host.clone(), p.port);
+                    opts.set_keep_alive(Duration::from_secs(p.keepalive.max(10)));
+                    if let (Some(u), Some(pw)) = (&p.username, &p.password) {
+                        opts.set_credentials(u.clone(), pw.clone());
+                    }
+                    opts.set_clean_session(true);
+                    let (c, el) = AsyncClient::new(opts, CLIENT_CAP);
+                    shared.lock().unwrap().reset();
+                    client = Some(c.clone());
+                    let _ = ev_tx.send(MqttEvent::Connecting).await;
+                    // 事件循环独立任务：永不因请求处理被 cancel，避免半包写入被中断。
+                    poll_task = Some(tokio::spawn(poll_loop(
+                        el,
+                        c,
+                        shared.clone(),
+                        ev_tx.clone(),
+                        p,
+                    )));
                 }
-            };
-            tokio::select! {
-                req = requests.recv() => match req {
-                    Ok(MqttRequest::Connect(p)) => {
-                        let mut opts = MqttOptions::new(p.client_id.clone(), p.host.clone(), p.port);
-                        opts.set_keep_alive(Duration::from_secs(p.keepalive.max(10)));
-                        if let (Some(u), Some(pw)) = (&p.username, &p.password) {
-                            opts.set_credentials(u.clone(), pw.clone());
-                        }
-                        opts.set_clean_session(true);
-                        let (c, el) = AsyncClient::new(opts, 64);
-                        client = Some(c);
-                        eventloop = Some(el);
-                        conn = Some(p);
-                        let _ = ev_tx.send(MqttEvent::Connecting).await;
+                MqttRequest::Disconnect => {
+                    if let Some(c) = &client {
+                        let _ = c.try_disconnect();
                     }
-                    Ok(MqttRequest::Disconnect) => {
+                    if let Some(h) = poll_task.take() {
+                        h.abort();
+                    }
+                    client = None;
+                    shared.lock().unwrap().reset();
+                    let _ = ev_tx.send(MqttEvent::Disconnected).await;
+                }
+                MqttRequest::Publish { topic, payload } => {
+                    if !shared.lock().unwrap().connected {
+                        // QoS0 语义：未连接时丢弃，避免重连后把过期命令发出去
+                        log::warn!("未连接，丢弃发布: {topic}");
+                        continue;
+                    }
+                    if let Some(c) = &client {
+                        if let Err(e) =
+                            c.try_publish(&topic, QoS::AtMostOnce, false, payload.into_bytes())
+                        {
+                            log::warn!("发布失败 {topic}: {e}");
+                        }
+                    }
+                }
+                MqttRequest::Subscribe { topic, qos } => {
+                    shared.lock().unwrap().subs.insert(topic.clone(), qos);
+                    if shared.lock().unwrap().connected {
                         if let Some(c) = &client {
-                            let _ = c.disconnect().await;
+                            if let Err(e) = c.try_subscribe(&topic, to_qos(qos)) {
+                                log::warn!("订阅失败 {topic}: {e}");
+                            }
                         }
-                        break;
                     }
-                    Ok(MqttRequest::Publish { topic, payload }) => {
+                }
+                MqttRequest::Unsubscribe { topic } => {
+                    shared.lock().unwrap().subs.remove(&topic);
+                    if shared.lock().unwrap().connected {
                         if let Some(c) = &client {
-                            let _ = c.publish(&topic, QoS::AtMostOnce, false, payload.into_bytes()).await;
-                        }
-                    }
-                    Ok(MqttRequest::Subscribe { topic, qos }) => {
-                        subs.insert(topic.clone(), qos);
-                        if connected {
-                            if let Some(c) = &client {
-                                let _ = c.subscribe(&topic, to_qos(qos)).await;
+                            if let Err(e) = c.try_unsubscribe(&topic) {
+                                log::warn!("退订失败 {topic}: {e}");
                             }
                         }
                     }
-                    Ok(MqttRequest::Unsubscribe { topic }) => {
-                        subs.remove(&topic);
-                        if connected {
-                            if let Some(c) = &client {
-                                let _ = c.unsubscribe(&topic).await;
-                            }
-                        }
-                    }
-                    Ok(MqttRequest::Rediscover) => {
+                }
+                MqttRequest::Rediscover => {
+                    if shared.lock().unwrap().connected {
                         if let Some(c) = &client {
-                            for (t, p) in discovery::probe_messages() {
-                                let _ = c.publish(&t, QoS::AtMostOnce, false, p.into_bytes()).await;
-                            }
-                        }
-                    }
-                    Err(_) => break, // 请求通道关闭（UI 退出）
-                },
-                ev = next_event => match ev {
-                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                        connected = true;
-                        if let (Some(c), Some(p)) = (&client, &conn) {
-                            // 重连后重放全部订阅
-                            for (t, q) in &subs {
-                                let _ = c.subscribe(t, to_qos(*q)).await;
-                            }
-                            // 自动订阅发现主题（不入 subs，避免 # 全订时与手动订阅集混淆）
-                            for (t, q) in discovery::discovery_subscriptions() {
-                                if !subs.contains_key(&t) {
-                                    let _ = c.subscribe(&t, to_qos(q)).await;
+                            for (t, pl) in discovery::probe_messages() {
+                                if let Err(e) =
+                                    c.try_publish(&t, QoS::AtMostOnce, false, pl.into_bytes())
+                                {
+                                    log::warn!("探测发布失败 {t}: {e}");
                                 }
                             }
-                            // 主题发现探测
-                            for (t, p) in discovery::probe_messages() {
-                                let _ = c.publish(&t, QoS::AtMostOnce, false, p.into_bytes()).await;
-                            }
-                            let _ = ev_tx.send(MqttEvent::Connected {
-                                host: p.host.clone(),
-                                port: p.port,
-                                client_id: p.client_id.clone(),
-                            }).await;
                         }
-                    }
-                    Ok(Event::Incoming(Packet::Publish(p))) => {
-                        let payload = String::from_utf8_lossy(&p.payload).into_owned();
-                        let _ = ev_tx.send(MqttEvent::Message { topic: p.topic, payload }).await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("mqtt eventloop error: {e}");
-                        if connected {
-                            connected = false;
-                            let _ = ev_tx.send(MqttEvent::Disconnected).await;
-                        }
-                        tokio::time::sleep(POLL_ERROR_RETRY).await; // rumqttc 会自动重连，退避防热循环
                     }
                 }
             }
         }
+
+        // 请求通道关闭（UI 退出）
+        if let Some(c) = &client {
+            let _ = c.try_disconnect();
+        }
+        if let Some(h) = poll_task.take() {
+            h.abort();
+        }
         let _ = ev_tx.send(MqttEvent::Disconnected).await;
     });
+}
+
+/// 事件循环任务：独占 `EventLoop` 并持续 poll，永不被请求处理取消。
+async fn poll_loop(
+    mut el: EventLoop,
+    client: AsyncClient,
+    shared: Arc<Mutex<Shared>>,
+    ev_tx: async_channel::Sender<MqttEvent>,
+    p: ConnParams,
+) {
+    loop {
+        match el.poll().await {
+            Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                let (subs, has_hash) = {
+                    let mut sh = shared.lock().unwrap();
+                    sh.connected = true;
+                    sh.failure_reported = false;
+                    (sh.subs.clone(), sh.subs.contains_key("#"))
+                };
+                // 用 try_* 重放，绝不 await（避免占满 rumqttc 请求通道后自锁）
+                for (t, q) in &subs {
+                    if let Err(e) = client.try_subscribe(t, to_qos(*q)) {
+                        log::warn!("重放订阅失败 {t}: {e}");
+                    }
+                }
+                // `#` 全订时跳过发现主题，避免重复投递
+                if !has_hash {
+                    for (t, q) in discovery::discovery_subscriptions() {
+                        let already = shared.lock().unwrap().subs.contains_key(&t);
+                        if !already {
+                            if let Err(e) = client.try_subscribe(&t, to_qos(q)) {
+                                log::warn!("发现订阅失败 {t}: {e}");
+                            }
+                        }
+                    }
+                }
+                // 主题发现探测
+                for (t, pl) in discovery::probe_messages() {
+                    if let Err(e) = client.try_publish(&t, QoS::AtMostOnce, false, pl.into_bytes())
+                    {
+                        log::warn!("探测发布失败 {t}: {e}");
+                    }
+                }
+                let _ = ev_tx
+                    .send(MqttEvent::Connected {
+                        host: p.host.clone(),
+                        port: p.port,
+                        client_id: p.client_id.clone(),
+                    })
+                    .await;
+            }
+            Ok(Event::Incoming(Packet::Publish(pkt))) => {
+                let payload = String::from_utf8_lossy(&pkt.payload).into_owned();
+                let _ = ev_tx
+                    .send(MqttEvent::Message {
+                        topic: pkt.topic,
+                        payload,
+                    })
+                    .await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("mqtt eventloop error: {e}");
+                let notify = {
+                    let mut sh = shared.lock().unwrap();
+                    let was = sh.connected;
+                    sh.connected = false;
+                    let notify = was || !sh.failure_reported;
+                    sh.failure_reported = true;
+                    notify
+                };
+                if notify {
+                    let _ = ev_tx.send(MqttEvent::Disconnected).await;
+                }
+                tokio::time::sleep(POLL_ERROR_RETRY).await; // rumqttc 会自动重连，退避防热循环
+            }
+        }
+    }
 }
 
 fn to_qos(q: u8) -> QoS {
