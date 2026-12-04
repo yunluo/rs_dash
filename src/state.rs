@@ -52,6 +52,8 @@ pub struct AppState {
     pub echo: EchoFilter,
 
     pub commands: Vec<Command>,
+    /// 命令落盘路径（默认 db/commands.json；测试指向临时目录）
+    pub commands_path: std::path::PathBuf,
     pub topic_history: Vec<String>,
     pub payload_history: Vec<String>,
     pub subscribe_all: bool,
@@ -84,6 +86,7 @@ impl AppState {
             discovery: DiscoveryParser::new(),
             echo: EchoFilter::new(),
             commands,
+            commands_path: std::path::PathBuf::from("db/commands.json"),
             topic_history,
             payload_history: Vec::new(),
             subscribe_all,
@@ -95,7 +98,58 @@ impl AppState {
 
     /// 测试专用（真实构造走 new）
     pub fn new_for_test() -> Self {
-        Self::new(Vec::new(), Vec::new(), false, false)
+        let mut s = Self::new(Vec::new(), Vec::new(), false, false);
+        s.commands_path = std::env::temp_dir()
+            .join("rs_dash_test_state")
+            .join("commands.json");
+        s
+    }
+
+    // ===== 命令管理（增删改/移动/收藏 + 落盘） =====
+
+    pub fn save_commands_to_disk(&self) {
+        if let Err(e) = crate::commands::save_commands(&self.commands_path, &self.commands) {
+            log::warn!("保存命令失败: {e}");
+        }
+    }
+
+    /// pos 相对移动（-1 上移 / +1 下移）；越界时不做任何事
+    pub fn move_command(&mut self, index: usize, pos: i32) {
+        let to = index as i64 + pos as i64;
+        if index >= self.commands.len() || to < 0 || to >= self.commands.len() as i64 {
+            return;
+        }
+        self.commands.swap(index, to as usize);
+        self.save_commands_to_disk();
+    }
+
+    pub fn set_command(&mut self, index: usize, cmd: Command) {
+        if index >= self.commands.len() {
+            return;
+        }
+        self.commands[index] = cmd;
+        self.save_commands_to_disk();
+    }
+
+    pub fn add_command(&mut self, cmd: Command) {
+        self.commands.push(cmd);
+        self.save_commands_to_disk();
+    }
+
+    pub fn delete_command(&mut self, index: usize) {
+        if index >= self.commands.len() {
+            return;
+        }
+        self.commands.remove(index);
+        self.save_commands_to_disk();
+    }
+
+    pub fn toggle_favorite(&mut self, index: usize) {
+        if index >= self.commands.len() {
+            return;
+        }
+        self.commands[index].favorite = !self.commands[index].favorite;
+        self.save_commands_to_disk();
     }
 
     /// 收到/发出一条消息（sent=true 时计入发送并做回声过滤由调用方决定）
@@ -214,5 +268,57 @@ mod tests {
         }
         assert_eq!(s.payload_history.len(), 50);
         assert_eq!(s.payload_history[0], "v59");
+    }
+
+    fn cmd(name: &str, payload: &str) -> crate::commands::Command {
+        crate::commands::Command {
+            name: name.to_string(),
+            topic: String::new(),
+            payload: payload.to_string(),
+            params: Vec::new(),
+            favorite: false,
+        }
+    }
+
+    #[test]
+    fn move_command_swaps_and_respects_bounds() {
+        let mut s = AppState::new_for_test();
+        s.commands = vec![cmd("a", "1"), cmd("b", "2"), cmd("c", "3")];
+        s.move_command(1, -1);
+        assert_eq!(s.commands[0].name, "b");
+        assert_eq!(s.commands[1].name, "a");
+        s.move_command(0, -1); // 已在顶部：不动
+        assert_eq!(s.commands[0].name, "b");
+        s.move_command(2, 1); // 已在底部：不动
+        assert_eq!(s.commands[2].name, "c");
+        s.move_command(9, -1); // 越界索引：不动
+        assert_eq!(s.commands.len(), 3);
+    }
+
+    #[test]
+    fn set_add_delete_and_favorite_persist() {
+        let mut s = AppState::new_for_test();
+        s.commands = vec![cmd("a", "1")];
+        s.set_command(0, cmd("a2", "11"));
+        assert_eq!(s.commands[0].payload, "11");
+        s.add_command(cmd("b", "2"));
+        assert_eq!(s.commands.len(), 2);
+        s.toggle_favorite(1);
+        assert!(s.commands[1].favorite);
+        s.toggle_favorite(1);
+        assert!(!s.commands[1].favorite);
+        s.delete_command(0);
+        assert_eq!(s.commands.len(), 1);
+        assert_eq!(s.commands[0].name, "b");
+        // 越界操作不 panic
+        s.set_command(5, cmd("x", "x"));
+        s.delete_command(5);
+        s.toggle_favorite(5);
+        assert_eq!(s.commands.len(), 1);
+
+        // 落盘后可重新读回（save_commands_to_disk 已由上面的操作触发）
+        let loaded = crate::commands::load_commands(&s.commands_path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "b");
     }
 }

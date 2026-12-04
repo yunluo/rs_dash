@@ -166,11 +166,15 @@ fn main() {
                             cx,
                         )
                     });
+                    let panel = cx.new(|cx| {
+                        widgets::command_panel::CommandPanelView::new(app_state.clone(), cx)
+                    });
                     cx.new(|_| RootView {
                         state: app_state.clone(),
                         mqtt: mqtt.clone(),
                         status,
                         log,
+                        panel,
                         pubbar,
                     })
                 },

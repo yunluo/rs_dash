@@ -50,6 +50,8 @@ impl Render for StatusBarView {
             .unwrap_or_else(|| "00:00:00".to_string());
         let (rate, subs, recv, sent) = (s.rate_per_sec(), s.stats_subs, s.stats_recv, s.stats_sent);
         let discovery_count = s.discovery.total();
+        let fav_count = s.commands.iter().filter(|c| c.favorite).count();
+        let state_menu = self.state.clone();
         let mqtt = self.mqtt.clone();
 
         h_flex()
@@ -78,10 +80,38 @@ impl Render for StatusBarView {
             .child(
                 Button::new("btn-favorites")
                     .ghost()
-                    .label("常用(0)")
-                    .dropdown_menu(|menu, _, _| {
-                        // Task 12 接线收藏命令
-                        menu.item(PopupMenuItem::new("（无收藏）").on_click(|_, _, _| {}))
+                    .label(format!("常用({fav_count})"))
+                    .dropdown_menu({
+                        let state = state_menu.clone();
+                        move |menu, _, cx| {
+                            let items: Vec<(usize, String)> = state
+                                .read(cx)
+                                .commands
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| c.favorite)
+                                .map(|(i, c)| (i, c.name.clone()))
+                                .collect();
+                            if items.is_empty() {
+                                return menu
+                                    .item(PopupMenuItem::new("（无收藏）").on_click(|_, _, _| {}));
+                            }
+                            let mut menu = menu;
+                            for (i, name) in items {
+                                let state = state.clone();
+                                menu = menu.item(PopupMenuItem::new(name).on_click(
+                                    move |_, window, cx| {
+                                        crate::widgets::dialogs::activate_command(
+                                            window,
+                                            cx,
+                                            state.clone(),
+                                            i,
+                                        );
+                                    },
+                                ));
+                            }
+                            menu
+                        }
                     }),
             )
             // 右侧统计

@@ -5,7 +5,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Sizable as _,
+    h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _,
 };
 use gpui_kit::*;
 
@@ -88,6 +88,24 @@ impl PublishBarView {
             return;
         }
         let payload = self.payload.read(cx).value().to_string();
+        // delete_file 防误删：受保护目录本身直接拦截（与 mqtt_dash 发布前校验一致）
+        if crate::commands::is_blocked_delete(&payload) {
+            let target = crate::commands::delete_file_target(&payload).unwrap_or_default();
+            log::warn!("delete_file 被拦截，目标在禁止清单: {target}");
+            cx.defer(move |cx| {
+                let Some(handle) = cx.active_window() else {
+                    return;
+                };
+                let _ = handle.update(cx, move |_, window, cx| {
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        alert
+                            .title("禁止删除")
+                            .description(format!("目标路径在禁止清单内，无法删除:\n{target}"))
+                    });
+                });
+            });
+            return;
+        }
         let state = self.state.clone();
         let mqtt = self.mqtt.clone();
 

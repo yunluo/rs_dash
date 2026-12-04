@@ -1,3 +1,4 @@
+pub mod command_panel;
 pub mod dialogs;
 pub mod message_log;
 pub mod publish_bar;

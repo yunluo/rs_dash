@@ -1,15 +1,18 @@
 use crate::bridge::{gen_client_id, ConnParams, MqttHandle};
-use crate::state::{AppState, ConnState};
+use crate::commands::{substitute, Command, ParamKind};
+use crate::state::{AppState, ConnState, DraftFill};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _,
 };
 use gpui_kit::*;
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 const DEFAULT_HOST: &str = "10.89.65.196";
 const DEFAULT_PORT: &str = "1883";
@@ -370,3 +373,458 @@ fn subscribe_result_checkbox(
 
 // Task 14 将替换为真实现。
 pub fn open_about_dialog(_window: &mut Window, _cx: &mut App) {}
+
+// ============================================
+// 快捷命令：激活 / 参数 / 编辑 / 管理
+// ============================================
+
+/// 命令激活统一入口（面板双击、状态栏「常用」菜单共用）：
+/// 无参命令直接填充发布栏草稿；带参命令弹参数对话框。
+pub fn activate_command(
+    window: &mut Window,
+    cx: &mut App,
+    state: gpui::Entity<AppState>,
+    index: usize,
+) {
+    let Some(cmd) = state.read(cx).commands.get(index).cloned() else {
+        return;
+    };
+    if cmd.params.is_empty() {
+        state.update(cx, |s, cx| {
+            s.draft = Some(DraftFill {
+                topic: if cmd.topic.is_empty() {
+                    None
+                } else {
+                    Some(cmd.topic.clone())
+                },
+                payload: cmd.payload.clone(),
+            });
+            cx.notify();
+        });
+        return;
+    }
+    open_param_dialog(window, cx, state, index);
+}
+
+/// 参数设置对话框：确认后把 {param} 替换为输入值并填充发布栏
+pub fn open_param_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    state: gpui::Entity<AppState>,
+    cmd_index: usize,
+) {
+    let (name, topic, payload, params) = {
+        let s = state.read(cx);
+        let Some(c) = s.commands.get(cmd_index) else {
+            return;
+        };
+        (c.name.clone(), c.topic.clone(), c.payload.clone(), c.params.clone())
+    };
+
+    let inputs: Vec<gpui::Entity<InputState>> = params
+        .iter()
+        .map(|p| {
+            let def = match &p.kind {
+                ParamKind::Combo { options } => options.first().cloned().unwrap_or_default(),
+                ParamKind::String | ParamKind::Number => String::new(),
+            };
+            let placeholder = format!("请输入{}", p.name);
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(def))
+        })
+        .collect();
+    let first_focus = Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_focus.replace(false) {
+            if let Some(first) = inputs.first() {
+                first.focus_handle(cx).focus(window, cx);
+            }
+        }
+
+        let topic_hint = if topic.is_empty() {
+            "（使用发布栏当前主题）".to_string()
+        } else {
+            topic.clone()
+        };
+        let rows: Vec<AnyElement> = params
+            .iter()
+            .zip(inputs.iter())
+            .map(|(p, input)| {
+                let hint = match &p.kind {
+                    ParamKind::Combo { options } => {
+                        format!("{}（可选: {}）", p.name, options.join("/"))
+                    }
+                    ParamKind::Number => format!("{}（数字）", p.name),
+                    ParamKind::String => p.name.clone(),
+                };
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Label::new(hint)
+                            .id(format!("param-label-{}", p.name))
+                            .text_size(px(12.)),
+                    )
+                    .child(Input::new(input).small())
+                    .into_any_element()
+            })
+            .collect();
+
+        dialog
+            .title(format!("参数设置: {name}"))
+            .w(px(420.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        Label::new(format!("主题: {topic_hint}"))
+                            .id("param-topic")
+                            .text_size(px(12.)),
+                    )
+                    .children(rows),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(Button::new("param-cancel").label("取消").on_click(
+                        |_, window, cx| {
+                            window.close_dialog(cx);
+                        },
+                    ))
+                    .child(
+                        Button::new("param-ok").primary().label("插入").on_click({
+                            let inputs = inputs.clone();
+                            let state = state.clone();
+                            let payload = payload.clone();
+                            let params = params.clone();
+                            let topic = topic.clone();
+                            move |_, window, cx| {
+                                let mut vals: HashMap<String, String> = HashMap::new();
+                                let mut invalid = false;
+                                for (p, input) in params.iter().zip(inputs.iter()) {
+                                    let v = input.read(cx).value().trim().to_string();
+                                    if v.is_empty() {
+                                        invalid = true;
+                                        break;
+                                    }
+                                    if matches!(p.kind, ParamKind::Number)
+                                        && v.parse::<f64>().is_err()
+                                    {
+                                        invalid = true;
+                                        break;
+                                    }
+                                    vals.insert(p.name.clone(), v);
+                                }
+                                // v1：空/非法参数保持对话框打开，等待修正
+                                if invalid {
+                                    return;
+                                }
+                                let filled = substitute(&payload, &vals);
+                                // 防误删：受保护目录本身直接拒绝
+                                if crate::commands::is_blocked_delete(&filled) {
+                                    let target = crate::commands::delete_file_target(&filled)
+                                        .unwrap_or_default();
+                                    window.close_dialog(cx);
+                                    window.open_alert_dialog(cx, move |alert, _, _| {
+                                        alert
+                                            .title("禁止删除")
+                                            .description(format!(
+                                                "目标路径在禁止清单内，无法删除:\n{target}"
+                                            ))
+                                    });
+                                    return;
+                                }
+                                state.update(cx, |s, cx| {
+                                    s.draft = Some(DraftFill {
+                                        topic: if topic.is_empty() {
+                                            None
+                                        } else {
+                                            Some(topic.clone())
+                                        },
+                                        payload: filled,
+                                    });
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            }
+                        }),
+                    ),
+            )
+    });
+}
+
+/// 命令添加/编辑对话框；`edit: Some(index)` 为编辑
+pub fn open_command_edit_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    state: gpui::Entity<AppState>,
+    edit: Option<usize>,
+) {
+    let existing: Option<Command> = edit.and_then(|i| state.read(cx).commands.get(i).cloned());
+
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("命令名称"));
+    let topic = cx.new(|cx| {
+        InputState::new(window, cx).placeholder("主题（可选，留空使用发布栏当前主题）")
+    });
+    let payload = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(3)
+            .placeholder("消息内容，用 {参数名} 标记占位符\n例: cmd:ping|{host}|{count}")
+    });
+    let params_text = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(3)
+            .placeholder("每行一个参数：名称[:类型[:选项1|选项2]]\n类型 ∈ string/number/combo")
+    });
+    let favorite = Rc::new(Cell::new(
+        existing.as_ref().map(|c| c.favorite).unwrap_or(false),
+    ));
+
+    if let Some(c) = &existing {
+        name.update(cx, |s, cx| s.set_value(c.name.clone(), window, cx));
+        topic.update(cx, |s, cx| s.set_value(c.topic.clone(), window, cx));
+        payload.update(cx, |s, cx| s.set_value(c.payload.clone(), window, cx));
+        params_text.update(cx, |s, cx| {
+            s.set_value(crate::commands::serialize_params(&c.params), window, cx)
+        });
+    }
+
+    window.open_dialog(cx, move |dialog, _, _cx| {
+        let (name, topic, payload, params_text) = (
+            name.clone(),
+            topic.clone(),
+            payload.clone(),
+            params_text.clone(),
+        );
+        let state = state.clone();
+        let favorite = favorite.clone();
+
+        dialog
+            .title(if edit.is_some() { "编辑命令" } else { "添加命令" })
+            .w(px(480.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(field("名称", &name))
+                    .child(field("主题", &topic))
+                    .child(Label::new("消息内容").id("cmd-edit-payload").text_size(px(12.)))
+                    .child(Textarea::new(&payload).small())
+                    .child(Label::new("参数定义").id("cmd-edit-params").text_size(px(12.)))
+                    .child(Textarea::new(&params_text).small())
+                    .child(
+                        Checkbox::new("cmd-edit-favorite")
+                            .label("设为常用命令（显示在底部状态栏）")
+                            .checked(favorite.get())
+                            .on_change({
+                                let favorite = favorite.clone();
+                                move |v, _, _| favorite.set(*v)
+                            }),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(Button::new("cmd-cancel").label("取消").on_click(|_, window, cx| {
+                        window.close_dialog(cx);
+                    }))
+                    .child(
+                        Button::new("cmd-save").primary().label("保存").on_click({
+                            let (name, topic, payload, params_text) = (
+                                name.clone(),
+                                topic.clone(),
+                                payload.clone(),
+                                params_text.clone(),
+                            );
+                            let state = state.clone();
+                            let favorite = favorite.clone();
+                            move |_, window, cx| {
+                                let cmd = Command {
+                                    name: name.read(cx).value().trim().to_string(),
+                                    topic: topic.read(cx).value().trim().to_string(),
+                                    payload: payload.read(cx).value().trim().to_string(),
+                                    params: crate::commands::parse_params(
+                                        &params_text.read(cx).value(),
+                                    ),
+                                    favorite: favorite.get(),
+                                };
+                                if cmd.name.is_empty() || cmd.payload.is_empty() {
+                                    return;
+                                }
+                                state.update(cx, |s, cx| {
+                                    match edit {
+                                        Some(i) => s.set_command(i, cmd.clone()),
+                                        None => s.add_command(cmd.clone()),
+                                    }
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                                // 管理对话框（若仍开着）需要按新数据重建行
+                                window.refresh();
+                            }
+                        }),
+                    ),
+            )
+    });
+}
+
+/// 命令管理对话框：编辑/上移/下移/收藏/删除（每行独立操作；行列表用变高虚拟列表，可滚动）
+pub fn open_command_manage_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    state: gpui::Entity<AppState>,
+) {
+    let list_state = ListState::new(0, ListAlignment::Top, px(200.));
+    let last_sig: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let state = state.clone();
+        // (主列表索引, 名称, 是否常用)
+        let rows: Rc<Vec<(usize, String, bool)>> = {
+            let s = state.read(cx);
+            Rc::new(
+                s.commands
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.name.clone(), c.favorite))
+                    .collect(),
+            )
+        };
+        let sig = crate::commands::commands_signature(&state.read(cx).commands);
+        if last_sig.get() != Some(sig) {
+            list_state.reset(rows.len());
+            last_sig.set(Some(sig));
+        }
+
+        let body: AnyElement = if rows.is_empty() {
+            Label::new("暂无命令")
+                .id("cmd-manage-empty")
+                .into_any_element()
+        } else {
+            div()
+                .h(px(360.))
+                .child(
+                    list(list_state.clone(), {
+                        let rows = rows.clone();
+                        let state = state.clone();
+                        move |ix, _, _| {
+                            let Some((i, name, favorite)) = rows.get(ix).cloned() else {
+                                return div().into_any_element();
+                            };
+                            let state_edit = state.clone();
+                            let state_up = state.clone();
+                            let state_down = state.clone();
+                            let state_fav = state.clone();
+                            let state_del = state.clone();
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .py_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .min_w_0()
+                                        .child(
+                                            Label::new(if favorite { "★" } else { " " })
+                                                .id(format!("cmd-star-{i}"))
+                                                .text_size(px(12.)),
+                                        )
+                                        .child(
+                                            Label::new(name)
+                                                .id(format!("cmd-mname-{i}"))
+                                                .text_size(px(13.)),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(format!("cmd-edit-{i}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("编辑")
+                                                .on_click(move |_, window, cx| {
+                                                    open_command_edit_dialog(
+                                                        window,
+                                                        cx,
+                                                        state_edit.clone(),
+                                                        Some(i),
+                                                    );
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(format!("cmd-up-{i}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↑")
+                                                .on_click(move |_, window, cx| {
+                                                    state_up.update(cx, |s, cx| {
+                                                        s.move_command(i, -1);
+                                                        cx.notify();
+                                                    });
+                                                    window.refresh();
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(format!("cmd-down-{i}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("↓")
+                                                .on_click(move |_, window, cx| {
+                                                    state_down.update(cx, |s, cx| {
+                                                        s.move_command(i, 1);
+                                                        cx.notify();
+                                                    });
+                                                    window.refresh();
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(format!("cmd-fav-{i}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .label(if favorite { "取消收藏" } else { "收藏" })
+                                                .on_click(move |_, window, cx| {
+                                                    state_fav.update(cx, |s, cx| {
+                                                        s.toggle_favorite(i);
+                                                        cx.notify();
+                                                    });
+                                                    window.refresh();
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(format!("cmd-del-{i}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("删除")
+                                                .on_click(move |_, window, cx| {
+                                                    state_del.update(cx, |s, cx| {
+                                                        s.delete_command(i);
+                                                        cx.notify();
+                                                    });
+                                                    window.refresh();
+                                                }),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        };
+
+        dialog
+            .title("管理快捷命令")
+            .w(px(560.))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(Label::new("所有快捷命令:").id("cmd-manage-title").text_size(px(12.)))
+                    .child(div().border_t_1().border_color(cx.theme().colors.border))
+                    .child(body),
+            )
+            .footer(DialogFooter::new().child(
+                Button::new("cmd-manage-close").label("关闭").on_click(|_, window, cx| {
+                    window.close_dialog(cx);
+                }),
+            ))
+    });
+}

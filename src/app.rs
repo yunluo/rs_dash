@@ -10,6 +10,7 @@ pub struct RootView {
     pub mqtt: MqttHandle,
     pub status: gpui::Entity<crate::widgets::status_bar::StatusBarView>,
     pub log: gpui::Entity<crate::widgets::message_log::MessageLogView>,
+    pub panel: gpui::Entity<crate::widgets::command_panel::CommandPanelView>,
     pub pubbar: gpui::Entity<crate::widgets::publish_bar::PublishBarView>,
 }
 
@@ -17,6 +18,7 @@ impl Render for RootView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
         let log = self.log.clone();
+        let panel = self.panel.clone();
 
         v_flex()
             .size_full()
@@ -32,7 +34,7 @@ impl Render for RootView {
                             .h_full()
                             .border_r_1()
                             .border_color(cx.theme().colors.border)
-                            .child("命令面板（Task 12 实现）"),
+                            .child(panel),
                     )
                     .child(
                         v_flex()

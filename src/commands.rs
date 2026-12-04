@@ -116,6 +116,90 @@ pub fn is_protected_dir(path: &str) -> bool {
     BLOCKLIST.iter().any(|b| norm == *b)
 }
 
+/// 从 payload 提取 `cmd:delete_file|<path>` 的目标路径（前缀大小写不敏感）。
+pub fn delete_file_target(payload: &str) -> Option<String> {
+    const PREFIX: &str = "cmd:delete_file|";
+    let p = payload.trim();
+    if p.len() < PREFIX.len() || !p[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    Some(p[PREFIX.len()..].trim().to_string())
+}
+
+/// payload 是否为应被拦截的 delete_file（目标恰为受保护目录本身）
+pub fn is_blocked_delete(payload: &str) -> bool {
+    delete_file_target(payload)
+        .map(|t| is_protected_dir(&t))
+        .unwrap_or(false)
+}
+
+/// 参数定义序列化：每行一个 `名称[:类型[:选项1|选项2]]`
+pub fn serialize_params(params: &[CmdParam]) -> String {
+    params
+        .iter()
+        .map(|p| match &p.kind {
+            ParamKind::String => p.name.clone(),
+            ParamKind::Number => format!("{}:number", p.name),
+            ParamKind::Combo { options } => {
+                format!("{}:combo:{}", p.name, options.join("|"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 解析参数定义文本；未知类型回落 string
+pub fn parse_params(text: &str) -> Vec<CmdParam> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let segs: Vec<&str> = line.split(':').collect();
+            let name = segs[0].trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let kind = match segs.get(1).map(|s| s.trim()) {
+                Some("number") => ParamKind::Number,
+                Some("combo") => ParamKind::Combo {
+                    options: segs
+                        .get(2)
+                        .map(|s| {
+                            s.split('|')
+                                .map(|o| o.trim().to_string())
+                                .filter(|o| !o.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                },
+                _ => ParamKind::String,
+            };
+            Some(CmdParam { name, kind })
+        })
+        .collect()
+}
+
+/// 命令集合签名：任一字段变化都要重建列表（面板/管理对话框共用）
+pub fn commands_signature(commands: &[Command]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    commands.len().hash(&mut h);
+    for c in commands {
+        c.name.hash(&mut h);
+        c.topic.hash(&mut h);
+        c.payload.hash(&mut h);
+        c.params.len().hash(&mut h);
+        for p in &c.params {
+            p.name.hash(&mut h);
+        }
+        c.favorite.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// 读 db/commands.json；缺省/空/损坏 → 回落内置 31 条
 pub fn load_commands(path: &Path) -> Vec<Command> {
     match std::fs::read(path) {
@@ -225,5 +309,56 @@ mod tests {
         assert_eq!(load_commands(&path).len(), 31);
         let missing = dir.join("nope.json");
         assert_eq!(load_commands(&missing).len(), 31);
+    }
+
+    #[test]
+    fn delete_file_target_extracts_path_case_insensitively() {
+        assert_eq!(
+            delete_file_target("cmd:delete_file|C:\\temp.txt").as_deref(),
+            Some("C:\\temp.txt")
+        );
+        assert_eq!(
+            delete_file_target("  CMD:Delete_File| D:/logs/a.txt  ").as_deref(),
+            Some("D:/logs/a.txt")
+        );
+        // 非 delete_file / 前缀不完整 → None
+        assert!(delete_file_target("cmd:delete_file").is_none());
+        assert!(delete_file_target("cmd:dir_list|C:\\").is_none());
+    }
+
+    #[test]
+    fn blocked_delete_only_for_protected_dir_itself() {
+        assert!(is_blocked_delete("cmd:delete_file|C:\\Windows"));
+        assert!(is_blocked_delete("cmd:delete_file|c:/pyapp"));
+        assert!(!is_blocked_delete("cmd:delete_file|C:\\Windows\\notepad.exe"));
+        assert!(!is_blocked_delete("cmd:delete_file|D:/logs/a.txt"));
+        assert!(!is_blocked_delete("cmd:sysinfo"));
+    }
+
+    #[test]
+    fn params_serialize_parse_roundtrip() {
+        let params = vec![
+            CmdParam { name: "host".into(), kind: ParamKind::String },
+            CmdParam { name: "count".into(), kind: ParamKind::Number },
+            CmdParam {
+                name: "mode".into(),
+                kind: ParamKind::Combo { options: vec!["fast".into(), "slow".into()] },
+            },
+        ];
+        let text = serialize_params(&params);
+        assert_eq!(text, "host\ncount:number\nmode:combo:fast|slow");
+        assert_eq!(parse_params(&text), params);
+    }
+
+    #[test]
+    fn parse_params_defaults_and_skips_blanks() {
+        let parsed = parse_params("\n  host  \n\ncount:number\nmode:combo\nweird:xyz\n");
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0], CmdParam { name: "host".into(), kind: ParamKind::String });
+        assert_eq!(parsed[1].kind, ParamKind::Number);
+        assert_eq!(parsed[2].kind, ParamKind::Combo { options: vec![] });
+        // 未知类型回落 string
+        assert_eq!(parsed[3].kind, ParamKind::String);
+        assert!(parse_params("").is_empty());
     }
 }
