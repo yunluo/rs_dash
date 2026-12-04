@@ -10,10 +10,49 @@ pub enum ParamKind {
     Combo { options: Vec<String> },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CmdParam {
     pub name: String,
     pub kind: ParamKind,
+}
+
+/// `CmdParam` 的反序列化中间结构，兼容两种 params 形态：
+/// - 本项目：`{"name": "host", "kind": "string" | "number" | {"combo": {"options": [...]}}}`
+/// - mqtt_dash：`{"name": "host", "label": "host", "type": "string" | "number" | "combo", "options": [...]}`
+///
+/// mqtt_dash 的 `label` 只用于它自己的参数对话框显示，这里忽略（未知字段默认跳过）。
+#[derive(Deserialize)]
+struct CmdParamRaw {
+    name: String,
+    #[serde(default)]
+    kind: Option<ParamKind>,
+    #[serde(default, rename = "type")]
+    ty: Option<String>,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for CmdParam {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = CmdParamRaw::deserialize(deserializer)?;
+        let kind = match (raw.kind, raw.ty.as_deref()) {
+            // 本项目形态优先
+            (Some(kind), _) => kind,
+            (None, Some("number")) => ParamKind::Number,
+            (None, Some("combo")) => ParamKind::Combo {
+                options: raw.options.unwrap_or_default(),
+            },
+            // 未知/缺省 type 回落 string（与 mqtt_dash `_extract_param_entries` 一致）
+            (None, _) => ParamKind::String,
+        };
+        Ok(CmdParam {
+            name: raw.name,
+            kind,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -207,10 +246,22 @@ pub fn load_commands(path: &Path) -> Vec<Command> {
             Ok(cmds) => cmds,
             Err(e) => {
                 log::warn!("commands.json 解析失败，回落内置命令: {e}");
+                backup_unparsable(path);
                 builtin_commands()
             }
         },
         _ => builtin_commands(),
+    }
+}
+
+/// 解析失败时把原文件另存为 `<path>.bak`。
+/// 否则回落到内置命令后，任何一次命令变更（增删改/移动/收藏）都会用内置列表
+/// 覆盖 `db/commands.json`，用户原有命令将不可恢复。
+fn backup_unparsable(path: &Path) {
+    let backup = std::path::PathBuf::from(format!("{}.bak", path.display()));
+    match std::fs::copy(path, &backup) {
+        Ok(_) => log::warn!("已将无法解析的命令文件备份到 {}", backup.display()),
+        Err(e) => log::warn!("备份 {} 失败: {e}", backup.display()),
     }
 }
 
@@ -309,6 +360,101 @@ mod tests {
         assert_eq!(load_commands(&path).len(), 31);
         let missing = dir.join("nope.json");
         assert_eq!(load_commands(&missing).len(), 31);
+    }
+
+    #[test]
+    fn cmd_param_accepts_native_and_mqtt_dash_shapes() {
+        // 本项目形态
+        let native: CmdParam = serde_json::from_str(r#"{"name":"host","kind":"string"}"#).unwrap();
+        assert_eq!(
+            native,
+            CmdParam {
+                name: "host".into(),
+                kind: ParamKind::String
+            }
+        );
+        let native_combo: CmdParam = serde_json::from_str(
+            r#"{"name":"mode","kind":{"combo":{"options":["fast","slow"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            native_combo.kind,
+            ParamKind::Combo {
+                options: vec!["fast".into(), "slow".into()]
+            }
+        );
+
+        // mqtt_dash 形态：type + label + options（label 被忽略）
+        let py: CmdParam =
+            serde_json::from_str(r#"{"name":"count","label":"次数","type":"number"}"#).unwrap();
+        assert_eq!(
+            py,
+            CmdParam {
+                name: "count".into(),
+                kind: ParamKind::Number
+            }
+        );
+        let py_combo: CmdParam = serde_json::from_str(
+            r#"{"name":"mode","label":"模式","type":"combo","options":["fast","slow"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            py_combo.kind,
+            ParamKind::Combo {
+                options: vec!["fast".into(), "slow".into()]
+            }
+        );
+
+        // 未知 type 回落 string；kind 与 type 并存时以 kind 为准
+        let unknown: CmdParam = serde_json::from_str(r#"{"name":"x","type":"weird"}"#).unwrap();
+        assert_eq!(unknown.kind, ParamKind::String);
+        let both: CmdParam =
+            serde_json::from_str(r#"{"name":"x","kind":"number","type":"string"}"#).unwrap();
+        assert_eq!(both.kind, ParamKind::Number);
+
+        // 缺 kind/type 仍回落 string，不再整份文件解析失败
+        let bare: CmdParam = serde_json::from_str(r#"{"name":"x","label":"y"}"#).unwrap();
+        assert_eq!(bare.kind, ParamKind::String);
+    }
+
+    #[test]
+    fn load_commands_accepts_mqtt_dash_file() {
+        let dir = std::env::temp_dir().join("rs_dash_test_commands_py_shape");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("commands.json");
+        std::fs::write(
+            &path,
+            r#"[
+              {"name":"sysinfo - 系统信息","topic":"cmd/request","payload":"cmd:sysinfo","params":[]},
+              {"name":"custom ping","topic":"cmd/request","payload":"cmd:ping|{host}|{count}",
+               "params":[{"name":"host","label":"host","type":"string"},
+                         {"name":"count","label":"count","type":"number"}]}
+            ]"#,
+        )
+        .unwrap();
+        let cmds = load_commands(&path);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].topic, "cmd/request");
+        assert_eq!(cmds[1].params.len(), 2);
+        assert_eq!(cmds[1].params[0].kind, ParamKind::String);
+        assert_eq!(cmds[1].params[1].kind, ParamKind::Number);
+        // 不应产生备份（解析成功）
+        assert!(!std::path::PathBuf::from(format!("{}.bak", path.display())).exists());
+    }
+
+    #[test]
+    fn load_commands_backs_up_unparsable_file() {
+        let dir = std::env::temp_dir().join("rs_dash_test_commands_backup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("commands.json");
+        let broken = r#"[{"name":"x","payload":"cmd:x","params":[{"kind":"bogus"}]}]"#;
+        std::fs::write(&path, broken).unwrap();
+
+        assert_eq!(load_commands(&path).len(), 31);
+
+        let backup = std::path::PathBuf::from(format!("{}.bak", path.display()));
+        assert!(backup.exists(), "解析失败时应生成 .bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), broken);
     }
 
     #[test]

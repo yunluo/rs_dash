@@ -14,6 +14,7 @@ mod widgets;
 
 use app::RootView;
 use bridge::{MqttEvent, MqttHandle, MqttRequest};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use state::{AppState, ConnState};
 use std::time::Duration;
@@ -64,6 +65,11 @@ fn main() {
                         return;
                     };
                     let _ = handle.update(cx, move |_, window, cx| {
+                        // 对话框打开时不抢焦点：否则后续按键会落到背景搜索框，
+                        // 而模态对话框看起来像失去响应。
+                        if window.has_active_dialog(cx) {
+                            return;
+                        }
                         target.update(cx, |s, cx| s.focus_handle(cx).focus(window, cx));
                     });
                 });

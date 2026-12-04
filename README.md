@@ -27,7 +27,10 @@ cargo test              # 单元测试
 ## 运行
 
 工作目录需可写（自动创建 `db/`、`log/`、`Config.ini`）。
-`db/commands.json`、`db/topic_history.json`、`db/subscribe_config.json` 与 mqtt_dash 外层字段兼容，可直接拷贝复用。
+`db/topic_history.json`、`db/subscribe_config.json` 与 mqtt_dash 格式一致，可直接拷贝复用。
+`db/commands.json` 外层字段兼容，参数定义同时接受 mqtt_dash 的 `type`/`label` 形态
+（`label` 不保留；本项目自身写回的是 `kind`）。若文件仍无法解析，启动时回落内置 31 条，
+并把原文件备份为 `db/commands.json.bak`，避免后续命令变更覆盖用户数据。
 
 环境变量 `RS_DASH_DEBUG=1` 开启 DEBUG 日志（日志同时写 `log/YYYYMMDD.log`）。
 
