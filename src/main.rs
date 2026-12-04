@@ -57,6 +57,17 @@ fn main() {
             // 保活：Sender 必须存活到进程退出，否则 worker 会立刻收到通道关闭并退出。
             // 由 RootView/StatusBar 持有该句柄。
             let mqtt = MqttHandle::new(req_tx);
+            // 启动时恢复“自动订阅 #”预设（worker 在 ConnAck 后重放订阅集合）
+            if sub_cfg.subscribe_all {
+                app_state.update(cx, |s, cx| {
+                    if !s.subscriptions.iter().any(|t| t == "#") {
+                        s.subscriptions.push("#".to_string());
+                        s.stats_subs = s.subscriptions.len() as u64;
+                    }
+                    cx.notify();
+                });
+                mqtt.subscribe("#".to_string(), 0);
+            }
             let events = mqtt_worker::start(req_rx);
 
             // MQTT 事件 → AppState（UI 桥接任务）

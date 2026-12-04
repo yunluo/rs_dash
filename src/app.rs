@@ -1,5 +1,5 @@
 use crate::bridge::MqttHandle;
-use crate::state::AppState;
+use crate::state::{AppState, ConnState};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
@@ -45,6 +45,11 @@ impl Render for RootView {
 
 impl RootView {
     fn render_menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let conn_state = self.state.clone();
+        let conn_mqtt = self.mqtt.clone();
+        let sub_state = self.state.clone();
+        let sub_mqtt = self.mqtt.clone();
+
         h_flex()
             .w_full()
             .h(px(32.))
@@ -71,16 +76,42 @@ impl RootView {
                 Button::new("menu-conn")
                     .ghost()
                     .label("连接")
-                    .dropdown_menu(|menu, _, _| {
-                        menu.item(PopupMenuItem::new("MQTT连接").on_click(|_, window, cx| {
-                            crate::widgets::dialogs::open_connect_dialog_stub(window, cx);
+                    .dropdown_menu(move |menu, _, _| {
+                        let s_conn = conn_state.clone();
+                        let m_conn = conn_mqtt.clone();
+                        let s_disc = conn_state.clone();
+                        let m_disc = conn_mqtt.clone();
+                        let s_sub = sub_state.clone();
+                        let m_sub = sub_mqtt.clone();
+                        menu.item(PopupMenuItem::new("MQTT连接").on_click(
+                            move |_, window, cx| {
+                                crate::widgets::dialogs::open_connect_dialog(
+                                    window,
+                                    cx,
+                                    s_conn.clone(),
+                                    m_conn.clone(),
+                                );
+                            },
+                        ))
+                        .item(PopupMenuItem::new("断开连接").on_click(move |_, _, cx| {
+                            m_disc.disconnect();
+                            s_disc.update(cx, |s, cx| {
+                                s.conn = ConnState::Disconnected;
+                                s.started_at = None;
+                                s.discovery.clear();
+                                cx.notify();
+                            });
                         }))
-                        .item(PopupMenuItem::new("断开连接").on_click(|_, _, _| {
-                            // Task 8 接线
-                        }))
-                        .item(PopupMenuItem::new("订阅管理").on_click(|_, window, cx| {
-                            crate::widgets::dialogs::open_subscribe_dialog_stub(window, cx);
-                        }))
+                        .item(PopupMenuItem::new("订阅管理").on_click(
+                            move |_, window, cx| {
+                                crate::widgets::dialogs::open_subscribe_dialog(
+                                    window,
+                                    cx,
+                                    s_sub.clone(),
+                                    m_sub.clone(),
+                                );
+                            },
+                        ))
                     }),
             )
             .child(
