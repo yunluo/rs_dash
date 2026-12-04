@@ -424,6 +424,10 @@ pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
 
 /// 命令激活统一入口（面板双击、状态栏「常用」菜单共用）：
 /// 无参命令直接填充发布栏草稿；带参命令弹参数对话框。
+///
+/// 只填 payload、**不动发布栏主题**：与 mqtt_dash `on_command_click`
+/// （`myevent.py:628-649` → `publish_bar.set_payload`，`publish_bar.py:243-245`）一致。
+/// 命令的 `topic` 字段在原版只用于展示，发布始终取发布栏当前主题。
 pub fn activate_command(
     window: &mut Window,
     cx: &mut App,
@@ -436,11 +440,7 @@ pub fn activate_command(
     if cmd.params.is_empty() {
         state.update(cx, |s, cx| {
             s.draft = Some(DraftFill {
-                topic: if cmd.topic.is_empty() {
-                    None
-                } else {
-                    Some(cmd.topic.clone())
-                },
+                topic: None,
                 payload: cmd.payload.clone(),
             });
             cx.notify();
@@ -539,7 +539,6 @@ pub fn open_param_dialog(
                             let state = state.clone();
                             let payload = payload.clone();
                             let params = params.clone();
-                            let topic = topic.clone();
                             move |_, window, cx| {
                                 let mut vals: HashMap<String, String> = HashMap::new();
                                 let mut invalid = false;
@@ -577,12 +576,9 @@ pub fn open_param_dialog(
                                     return;
                                 }
                                 state.update(cx, |s, cx| {
+                                    // 同 activate_command：只填 payload，不覆盖发布栏主题
                                     s.draft = Some(DraftFill {
-                                        topic: if topic.is_empty() {
-                                            None
-                                        } else {
-                                            Some(topic.clone())
-                                        },
+                                        topic: None,
                                         payload: filled,
                                     });
                                     cx.notify();

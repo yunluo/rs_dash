@@ -67,57 +67,59 @@ pub struct Command {
     pub favorite: bool,
 }
 
-fn cmd(name: &str, payload: &str, params: &[(&str, ParamKind)]) -> Command {
+/// 内置命令统一形态：topic 固定 `cmd/request`、无参数定义。
+///
+/// 与 mqtt_dash `_BUILTIN_COMMANDS`（`command_panel.py:87-275`）逐字一致：
+/// 原版内置命令的 payload 是**固定示例值**（不是 `{param}` 模板），`params` 全为空，
+/// 因此双击即填充、不弹参数框。`topic` 字段在原版仅用于展示（管理对话框 tooltip /
+/// 参数对话框标签），发布时始终取发布栏当前主题。
+fn cmd(name: &str, payload: &str) -> Command {
     Command {
         name: name.to_string(),
-        topic: String::new(),
+        topic: "cmd/request".to_string(),
         payload: payload.to_string(),
-        params: params
-            .iter()
-            .map(|(n, k)| CmdParam { name: n.to_string(), kind: k.clone() })
-            .collect(),
+        params: Vec::new(),
         favorite: false,
     }
 }
 
-// 计划残留：name 参数实际未使用，加 `_` 前缀消警告（保留签名以贴近计划文本）
-fn s(_name: &str) -> ParamKind { ParamKind::String }
-fn n(_name: &str) -> ParamKind { ParamKind::Number }
-
-/// 31 条内置命令（与 mqtt_dash _BUILTIN_COMMANDS 对齐；参数化命令用 {param} 占位符）
+/// 31 条内置命令，与 mqtt_dash `_BUILTIN_COMMANDS` 逐条对齐（顺序、名称、topic、payload、params）。
 pub fn builtin_commands() -> Vec<Command> {
     vec![
-        cmd("系统信息", "cmd:sysinfo", &[]),
-        cmd("进程列表", "cmd:process_list|{name}", &[("name", s(""))]),
-        cmd("服务列表", "cmd:service_list", &[]),
-        cmd("Ping", "cmd:ping|{host}|{count}", &[("host", s("")), ("count", n(""))]),
-        cmd("Ipconfig", "cmd:ipconfig", &[]),
-        cmd("Netstat", "cmd:netstat|{port}", &[("port", n(""))]),
-        cmd("结束进程", "cmd:kill_process|{name}", &[("name", s(""))]),
-        cmd("进程详情", "cmd:process_info|{pid}", &[("pid", n(""))]),
-        cmd("启动服务", "cmd:start_service|{name}", &[("name", s(""))]),
-        cmd("停止服务", "cmd:stop_service|{name}", &[("name", s(""))]),
-        cmd("目录列表", "cmd:dir_list|{path}", &[("path", s(""))]),
-        cmd("删除文件", "cmd:delete_file|{file_path}", &[("file_path", s(""))]),
-        cmd("下载文件", "cmd:download_file|{ftp_path}", &[("ftp_path", s(""))]),
-        cmd("上传文件", "cmd:upload_file|{local_path}", &[("local_path", s(""))]),
-        cmd("上传日志", "cmd:upload_logs", &[]),
-        cmd("安装应用", "cmd:install_app|{zip_path}|{local_dir}", &[("zip_path", s("")), ("local_dir", s(""))]),
-        cmd("Hello", "cmd:hello", &[]),
-        cmd("打开目录", "cmd:open_dir|{dir}", &[("dir", s(""))]),
-        cmd("Agent状态", "cmd:agent_status", &[]),
-        cmd("重启Agent", "cmd:agent_restart", &[]),
-        cmd("远程截屏", "cmd:screen", &[]),
-        cmd("桌面通知", "cmd:notify|{message}|{title}", &[("message", s("")), ("title", s(""))]),
-        cmd("API检测", "cmd:check_api|{url}", &[("url", s(""))]),
-        cmd("同步EQPID", "cmd:sync_eqpid", &[]),
-        cmd("重启软件", "cmd:py_agent|restart", &[]),
-        cmd("更新软件", "cmd:py_agent|update", &[]),
-        cmd("安装依赖", "cmd:py_agent|install_dep|{package}", &[("package", s(""))]),
-        cmd("上传日志(软件)", "cmd:py_agent|upload_log", &[]),
-        cmd("上传配置", "cmd:py_agent|upload_config", &[]),
-        cmd("下载配置", "cmd:py_agent|download_config", &[]),
-        cmd("agent_config - 操作配置", "cmd:kaoxiang|agent_config|get|PATH|log_dir", &[]),
+        cmd("sysinfo - 系统信息", "cmd:sysinfo"),
+        cmd("process_list - 进程列表", "cmd:process_list|python"),
+        cmd("service_list - Windows服务", "cmd:service_list"),
+        cmd("ping - 网络延迟", "cmd:ping|8.8.8.8|4"),
+        cmd("ipconfig - 网卡IP配置", "cmd:ipconfig"),
+        cmd("netstat - 网络连接", "cmd:netstat|8080"),
+        cmd("kill_process - 终止进程", "cmd:kill_process|python.exe"),
+        cmd("process_info - 进程详情", "cmd:process_info|1234"),
+        cmd("start_service - 启动服务", "cmd:start_service|W32Time"),
+        cmd("stop_service - 停止服务", "cmd:stop_service|W32Time"),
+        cmd("dir_list - 列出目录", "cmd:dir_list|C:\\"),
+        cmd("delete_file - 删除文件", "cmd:delete_file|C:\\temp.txt"),
+        cmd("download_file - FTP下载文件", "cmd:download_file|/pypi/test.py"),
+        cmd("upload_file - FTP上传文件", "cmd:upload_file|C:\\log\\1.txt"),
+        cmd("upload_logs - 上传日志", "cmd:upload_logs"),
+        cmd("install_app - 安装应用", "cmd:install_app|/tool/myapp.zip|D:\\apps"),
+        cmd("hello - 健康检查", "cmd:hello"),
+        cmd("open_dir - 打开目录", "cmd:open_dir|C:\\logs"),
+        cmd("agent_status - Agent状态", "cmd:agent_status"),
+        cmd("agent_restart - 重启Agent", "cmd:agent_restart"),
+        cmd("screen - 截屏上传", "cmd:screen"),
+        cmd("notify - 气泡通知", "cmd:notify|消息内容|通知标题"),
+        cmd(
+            "check_api - API连通检测",
+            "cmd:check_api|http://10.89.65.50:8036/api/GetProductdetailByLot",
+        ),
+        cmd("sync_eqpid - 同步eqpid", "cmd:sync_eqpid"),
+        cmd("restart - 重启APP", "cmd:py_agent|restart"),
+        cmd("update - 更新APP", "cmd:py_agent|update"),
+        cmd("install_dep - 安装Python依赖", "cmd:py_agent|install_dep|requests"),
+        cmd("upload_log - 上传py_agent日志", "cmd:py_agent|upload_log"),
+        cmd("upload_config - 上传py_agent配置", "cmd:py_agent|upload_config"),
+        cmd("download_config - 下载py_agent配置", "cmd:py_agent|download_config"),
+        cmd("agent_config - 操作配置", "cmd:kaoxiang|agent_config|get|PATH|log_dir"),
     ]
 }
 
@@ -291,6 +293,58 @@ mod tests {
             if c.params.is_empty() {
                 assert!(!c.payload.contains('{'), "paramless cmd {} has placeholder", c.name);
             }
+        }
+    }
+
+    /// 内置命令与 mqtt_dash `_BUILTIN_COMMANDS`（command_panel.py:87-275）逐字对齐，
+    /// 顺序、名称、topic、payload、params 全部锁定，防止再次漂移。
+    #[test]
+    fn builtin_matches_mqtt_dash_exactly() {
+        const EXPECTED: [(&str, &str); 31] = [
+            ("sysinfo - 系统信息", "cmd:sysinfo"),
+            ("process_list - 进程列表", "cmd:process_list|python"),
+            ("service_list - Windows服务", "cmd:service_list"),
+            ("ping - 网络延迟", "cmd:ping|8.8.8.8|4"),
+            ("ipconfig - 网卡IP配置", "cmd:ipconfig"),
+            ("netstat - 网络连接", "cmd:netstat|8080"),
+            ("kill_process - 终止进程", "cmd:kill_process|python.exe"),
+            ("process_info - 进程详情", "cmd:process_info|1234"),
+            ("start_service - 启动服务", "cmd:start_service|W32Time"),
+            ("stop_service - 停止服务", "cmd:stop_service|W32Time"),
+            ("dir_list - 列出目录", "cmd:dir_list|C:\\"),
+            ("delete_file - 删除文件", "cmd:delete_file|C:\\temp.txt"),
+            ("download_file - FTP下载文件", "cmd:download_file|/pypi/test.py"),
+            ("upload_file - FTP上传文件", "cmd:upload_file|C:\\log\\1.txt"),
+            ("upload_logs - 上传日志", "cmd:upload_logs"),
+            ("install_app - 安装应用", "cmd:install_app|/tool/myapp.zip|D:\\apps"),
+            ("hello - 健康检查", "cmd:hello"),
+            ("open_dir - 打开目录", "cmd:open_dir|C:\\logs"),
+            ("agent_status - Agent状态", "cmd:agent_status"),
+            ("agent_restart - 重启Agent", "cmd:agent_restart"),
+            ("screen - 截屏上传", "cmd:screen"),
+            ("notify - 气泡通知", "cmd:notify|消息内容|通知标题"),
+            (
+                "check_api - API连通检测",
+                "cmd:check_api|http://10.89.65.50:8036/api/GetProductdetailByLot",
+            ),
+            ("sync_eqpid - 同步eqpid", "cmd:sync_eqpid"),
+            ("restart - 重启APP", "cmd:py_agent|restart"),
+            ("update - 更新APP", "cmd:py_agent|update"),
+            ("install_dep - 安装Python依赖", "cmd:py_agent|install_dep|requests"),
+            ("upload_log - 上传py_agent日志", "cmd:py_agent|upload_log"),
+            ("upload_config - 上传py_agent配置", "cmd:py_agent|upload_config"),
+            ("download_config - 下载py_agent配置", "cmd:py_agent|download_config"),
+            ("agent_config - 操作配置", "cmd:kaoxiang|agent_config|get|PATH|log_dir"),
+        ];
+
+        let cmds = builtin_commands();
+        assert_eq!(cmds.len(), EXPECTED.len());
+        for (c, (name, payload)) in cmds.iter().zip(EXPECTED) {
+            assert_eq!(c.name, name, "名称与 mqtt_dash 不一致");
+            assert_eq!(c.payload, payload, "{name} 的 payload 与 mqtt_dash 不一致");
+            assert_eq!(c.topic, "cmd/request", "{name} 的 topic 应为 cmd/request");
+            assert!(c.params.is_empty(), "{name} 不应带参数定义");
+            assert!(!c.favorite, "{name} 默认不收藏");
         }
     }
 
