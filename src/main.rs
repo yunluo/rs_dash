@@ -137,7 +137,7 @@ fn main() {
             .detach();
 
             let status = cx.new(|cx| {
-                widgets::status_bar::StatusBarView::new(app_state.clone(), mqtt.clone(), cx)
+                widgets::status_bar::StatusBarView::new(app_state.clone(), cx)
             });
             open_window(
                 WindowOptions {

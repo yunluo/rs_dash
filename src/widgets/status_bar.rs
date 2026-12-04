@@ -1,5 +1,5 @@
-use crate::bridge::MqttHandle;
-use crate::state::{AppState, ConnState};
+use crate::discovery::AgentInfo;
+use crate::state::{AppState, ConnState, DraftFill};
 use crate::version::APP_VERSION;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
@@ -7,15 +7,17 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{h_flex, ActiveTheme as _};
 use gpui_kit::*;
 
+/// 群组内设备数超过该阈值时，显示名去掉「群组_」前缀（对齐 mqtt_dash）
+const SIMPLIFY_THRESHOLD: usize = 100;
+
 pub struct StatusBarView {
     state: gpui::Entity<AppState>,
-    mqtt: MqttHandle,
 }
 
 impl StatusBarView {
-    pub fn new(state: gpui::Entity<AppState>, mqtt: MqttHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: gpui::Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        Self { state, mqtt }
+        Self { state }
     }
 
     fn dot_color(conn: ConnState) -> gpui::Hsla {
@@ -52,7 +54,6 @@ impl Render for StatusBarView {
         let discovery_count = s.discovery.total();
         let fav_count = s.commands.iter().filter(|c| c.favorite).count();
         let state_menu = self.state.clone();
-        let mqtt = self.mqtt.clone();
 
         h_flex()
             .w_full()
@@ -70,11 +71,121 @@ impl Render for StatusBarView {
             .child(
                 Button::new("btn-discovery")
                     .ghost()
-                    .label(format!("主题({discovery_count})"))
-                    .dropdown_menu(move |menu, _, _| {
-                        // Task 13 在此构建三级发现菜单；先放占位项
-                        let _ = mqtt.clone();
-                        menu.item(PopupMenuItem::new("（未发现设备）").on_click(|_, _, _| {}))
+                    .label(if discovery_count == 0 {
+                        "主题".to_string()
+                    } else {
+                        format!("主题({discovery_count})")
+                    })
+                    .dropdown_menu({
+                        let state = state_menu.clone();
+                        move |menu, window, cx| {
+                            // 菜单展开时按最新发现树重建（与 mqtt_dash aboutToShow 一致）
+                            let tree: Vec<(String, Vec<(String, Vec<AgentInfo>)>)> = {
+                                let s = state.read(cx);
+                                s.discovery
+                                    .tree()
+                                    .iter()
+                                    .map(|(factory, groups)| {
+                                        (
+                                            factory.clone(),
+                                            groups
+                                                .iter()
+                                                .map(|(group, devices)| {
+                                                    (group.clone(), devices.clone())
+                                                })
+                                                .collect(),
+                                        )
+                                    })
+                                    .collect()
+                            };
+                            if tree.is_empty() {
+                                return menu.item(
+                                    PopupMenuItem::new("（无数据）").on_click(|_, _, _| {}),
+                                );
+                            }
+                            let mut menu = menu.accessibility_label("主题发现");
+                            for (factory, groups) in tree {
+                                let state = state.clone();
+                                let factory_label = factory.clone();
+                                menu = menu.submenu(
+                                    factory_label,
+                                    window,
+                                    cx,
+                                    move |m2, window, cx| {
+                                    let mut m2 = m2;
+                                    for (group, devices) in groups.clone() {
+                                        // 群组显示名：去掉厂级与 py_agent 前缀（mqtt_dash 规则）
+                                        let mut group_label = group.clone();
+                                        let prefix = format!("{factory}/");
+                                        if let Some(rest) = group_label.strip_prefix(&prefix) {
+                                            group_label = rest.to_string();
+                                        }
+                                        if let Some(rest) = group_label.strip_prefix("py_agent/") {
+                                            group_label = rest.to_string();
+                                        }
+                                        // 条目数超阈值时显示名去掉「群组_」前缀（仅显示简化）
+                                        let simplify = devices.len() > SIMPLIFY_THRESHOLD;
+                                        let name_prefix = format!("{group_label}_");
+                                        let mut items: Vec<(String, AgentInfo)> = devices
+                                            .iter()
+                                            .map(|d| {
+                                                let mut label = d.device.clone();
+                                                if simplify {
+                                                    if let Some(rest) =
+                                                        label.strip_prefix(&name_prefix)
+                                                    {
+                                                        if !rest.is_empty() {
+                                                            label = rest.to_string();
+                                                        }
+                                                    }
+                                                }
+                                                (label, d.clone())
+                                            })
+                                            .collect();
+                                        items.sort_by(|a, b| a.0.cmp(&b.0));
+
+                                        let state = state.clone();
+                                        m2 = m2.submenu(
+                                            group_label,
+                                            window,
+                                            cx,
+                                            move |m3, _, _| {
+                                                let mut m3 = m3;
+                                                for (label, d) in items.clone() {
+                                                    let badge = format!("[{}]", d.app.label());
+                                                    let topic = d.topic.clone();
+                                                    let state = state.clone();
+                                                    m3 = m3.item(
+                                                        PopupMenuItem::new(format!(
+                                                            "{badge} {label}"
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            // 复制完整主题 + 填充发布栏主题
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    topic.clone(),
+                                                                ),
+                                                            );
+                                                            state.update(cx, |s, cx| {
+                                                                s.draft = Some(DraftFill {
+                                                                    topic: Some(topic.clone()),
+                                                                    payload: String::new(),
+                                                                });
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                m3
+                                            },
+                                        );
+                                    }
+                                    m2
+                                    },
+                                );
+                            }
+                            menu
+                        }
                     }),
             )
             .child(

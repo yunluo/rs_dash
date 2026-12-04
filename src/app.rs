@@ -124,10 +124,14 @@ impl RootView {
                 Button::new("menu-tools")
                     .ghost()
                     .label("工具")
-                    .dropdown_menu(|menu, _, _| {
-                        menu.item(PopupMenuItem::new("主题发现").on_click(|_, _, _| {
-                            // Task 13 接线
-                        }))
+                    .dropdown_menu({
+                        let mqtt = self.mqtt.clone();
+                        move |menu, _, _| {
+                            menu.item(PopupMenuItem::new("主题发现").on_click({
+                                let mqtt = mqtt.clone();
+                                move |_, _, _| mqtt.rediscover()
+                            }))
+                        }
                     }),
             )
     }

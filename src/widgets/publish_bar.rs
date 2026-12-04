@@ -55,8 +55,11 @@ impl PublishBarView {
                             topic_entity
                                 .update(cx, |s, cx| s.set_value(t, window, cx));
                         }
-                        payload_entity
-                            .update(cx, |s, cx| s.set_value(payload, window, cx));
+                        // 空 payload 表示「只换主题」（发现菜单点击），保留当前消息内容
+                        if !payload.is_empty() {
+                            payload_entity
+                                .update(cx, |s, cx| s.set_value(payload, window, cx));
+                        }
                     });
                 });
             }
