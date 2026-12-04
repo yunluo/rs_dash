@@ -9,6 +9,7 @@ pub struct RootView {
     pub state: gpui::Entity<AppState>,
     pub mqtt: MqttHandle,
     pub status: gpui::Entity<crate::widgets::status_bar::StatusBarView>,
+    pub pubbar: gpui::Entity<crate::widgets::publish_bar::PublishBarView>,
 }
 
 impl Render for RootView {
@@ -36,7 +37,7 @@ impl Render for RootView {
                             .flex_1()
                             .min_w_0()
                             .child(div().flex_1().min_h_0().child("消息日志（Task 11 实现）"))
-                            .child(div().h(px(96.)).child("发布栏（Task 10 实现）")),
+                            .child(self.pubbar.clone()),
                     ),
             )
             .child(status)

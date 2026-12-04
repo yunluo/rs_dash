@@ -150,11 +150,20 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |_, cx| {
+                |window, cx| {
+                    let pubbar = cx.new(|cx| {
+                        widgets::publish_bar::PublishBarView::new(
+                            app_state.clone(),
+                            mqtt.clone(),
+                            window,
+                            cx,
+                        )
+                    });
                     cx.new(|_| RootView {
                         state: app_state.clone(),
                         mqtt: mqtt.clone(),
                         status,
+                        pubbar,
                     })
                 },
             )
