@@ -1,8 +1,9 @@
 use crate::bridge::MqttHandle;
 use crate::state::{AppState, ConnState};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, TitleBar};
 use gpui_kit::*;
 
 pub struct RootView {
@@ -23,6 +24,19 @@ impl Render for RootView {
         v_flex()
             .size_full()
             .font_family("Microsoft YaHei")
+            // 自绘标题栏：Windows 的最小化/最大化/关闭由 TitleBar 绘制并交给平台命中测试，
+            // 拖动与双击最大化也由它处理；「全屏」是应用自己的按钮（F11 同效）。
+            .child(
+                TitleBar::new()
+                    .child(h_flex().items_center().child(Label::new("MQTT智能化客户端")))
+                    .child(
+                        Button::new("title-fullscreen")
+                            .ghost()
+                            .xsmall()
+                            .label("全屏")
+                            .on_click(|_, window, _| window.toggle_fullscreen()),
+                    ),
+            )
             .child(self.render_menu_bar(cx))
             .child(
                 h_flex()
@@ -131,6 +145,10 @@ impl RootView {
                                 let mqtt = mqtt.clone();
                                 move |_, _, _| mqtt.rediscover()
                             }))
+                            .item(
+                                PopupMenuItem::new("全屏显示")
+                                    .on_click(|_, window, _| window.toggle_fullscreen()),
+                            )
                         }
                     }),
             )

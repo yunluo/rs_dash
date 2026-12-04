@@ -1,3 +1,7 @@
+// GUI 子系统：避免启动时弹出黑色控制台窗口。
+// `not(test)` 保证 cargo test 的测试 harness 仍是控制台子系统，测试输出不受影响。
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod app;
 mod bridge;
 mod commands;
@@ -9,33 +13,49 @@ mod mqtt_worker;
 mod single_instance;
 mod state;
 mod store;
+mod theme;
 mod version;
 mod widgets;
+mod win32;
 
 use app::RootView;
 use bridge::{MqttEvent, MqttHandle, MqttRequest};
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::*;
 use state::{AppState, ConnState};
+use std::io::Write as _;
 use std::time::Duration;
 
-gpui_kit::actions!(rs_dash, [FocusSearch]);
+gpui_kit::actions!(rs_dash, [FocusSearch, ToggleFullscreen]);
 
 /// Ctrl+F 的聚焦目标（由 MessageLogView 注册）
 pub struct SearchTarget(pub Option<gpui::Entity<gpui_kit::component::input::InputState>>);
 
 impl gpui::Global for SearchTarget {}
 
+/// 启动阶段的致命失败：弹框告知用户 + 尽力写 stderr + 退出。
+///
+/// GUI 子系统下没有控制台，eprintln! 写失败还会 panic，所以可见反馈以弹框为准。
+fn startup_fail(msg: &str) -> ! {
+    win32::message_box_error(version::APP_TITLE, msg);
+    let _ = std::io::stderr().write_all(format!("{msg}\n").as_bytes());
+    std::process::exit(1);
+}
+
 fn main() {
     if !single_instance::acquire() {
-        eprintln!("rs_dash 已在运行");
-        std::process::exit(1);
+        startup_fail("rs_dash 已在运行，请先关闭已启动的实例。");
     }
     if let Err(e) = store::dir_init() {
-        eprintln!("目录初始化失败: {e}");
-        std::process::exit(1);
+        startup_fail(&format!("目录初始化失败（无法创建 db/ 与 log/）: {e}"));
     }
-    let _ = logger::init(std::path::Path::new("log"));
+    // 日志失败不阻止启动，但没有日志会很难排查，弹框告知后继续。
+    if let Err(e) = logger::init(std::path::Path::new("log")) {
+        win32::message_box_error(
+            version::APP_TITLE,
+            &format!("日志初始化失败，将继续启动但没有日志: {e}"),
+        );
+    }
     let cfg = config::load_config(std::path::Path::new("Config.ini"));
     let cmd_list = commands::load_commands(std::path::Path::new("db/commands.json"));
     let topic_history = store::load_topic_history(std::path::Path::new("db/topic_history.json"));
@@ -51,10 +71,20 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx| {
             init(cx);
-            apply_dark_theme(cx);
+            theme::apply_dracula(cx);
 
             // Ctrl+F：聚焦消息日志搜索框（全局动作 + 全局路由，焦点在任何面板都生效）
-            cx.bind_keys([KeyBinding::new("ctrl-f", FocusSearch, None)]);
+            // F11：切换全屏（标题栏也有「全屏」按钮）
+            cx.bind_keys([
+                KeyBinding::new("ctrl-f", FocusSearch, None),
+                KeyBinding::new("f11", ToggleFullscreen, None),
+            ]);
+            cx.on_action(|_: &ToggleFullscreen, cx| {
+                let Some(handle) = cx.active_window() else {
+                    return;
+                };
+                let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
+            });
             cx.on_action(|_: &FocusSearch, cx| {
                 let Some(target) = cx.try_global::<SearchTarget>().and_then(|g| g.0.clone()) else {
                     return;
@@ -169,16 +199,20 @@ fn main() {
             let status = cx.new(|cx| {
                 widgets::status_bar::StatusBarView::new(app_state.clone(), cx)
             });
+            // 用 TitleBar 配套的窗口选项：隐藏系统标题栏（appears_transparent），
+            // 由 RootView 里自绘的 TitleBar 负责拖动与最小化/最大化/关闭按钮。
+            let mut options = TitleBar::window_options();
+            options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1200.), px(800.)),
+                cx,
+            )));
+            if let Some(tb) = options.titlebar.as_mut() {
+                // 任务栏 / Alt+Tab 显示的窗口标题（自绘标题栏的文案在 app.rs）
+                tb.title = Some("MQTT智能化客户端".into());
+            }
             open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(1200.), px(800.)),
-                        cx,
-                    ))),
-                    titlebar: None,
-                    ..Default::default()
-                },
+                options,
                 cx,
                 |window, cx| {
                     let pubbar = cx.new(|cx| {
@@ -211,10 +245,4 @@ fn main() {
             )
             .expect("failed to open window");
         });
-}
-
-/// v1 固定暗色主题
-fn apply_dark_theme(cx: &mut App) {
-    use gpui_kit::component::{Theme, ThemeMode};
-    Theme::change(ThemeMode::Dark, None, cx);
 }

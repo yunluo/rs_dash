@@ -13,7 +13,15 @@ serde_json = "1"
 rust-ini = "0.21"
 chrono = "0.4"
 log = "0.4"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+# Win32_Security：single_instance.rs 的 CreateMutexW 签名引用 SECURITY_ATTRIBUTES，被该 feature 门控
+#   （目前靠 tokio/mio/gpui 的 feature unification 顺带启用，显式声明避免依赖升级后编译失败）
+# Win32_UI_WindowsAndMessaging：win32.rs 的 MessageBoxW（GUI 子系统下无控制台，启动失败靠弹框反馈）
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 rand = "0.9"
 anyhow = "1"
 
