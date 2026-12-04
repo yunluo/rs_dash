@@ -1,39 +1,155 @@
+mod app;
 mod bridge;
 mod commands;
 mod config;
 mod discovery;
 mod echo_filter;
+mod logger;
 mod mqtt_worker;
+mod single_instance;
 mod state;
 mod store;
+mod version;
+mod widgets;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::label::Label;
+use app::RootView;
+use bridge::{MqttEvent, MqttHandle, MqttRequest};
 use gpui_kit::*;
-
-struct HelloWorld;
-
-impl Render for HelloWorld {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .font_family("Microsoft YaHei")
-            .child(Label::new("rs_dash hello"))
-            .child(Button::new("ok").primary().label("OK").on_click(|_, _, _| println!("clicked")))
-    }
-}
+use state::{AppState, ConnState};
+use std::time::Duration;
 
 fn main() {
+    if !single_instance::acquire() {
+        eprintln!("rs_dash 已在运行");
+        std::process::exit(1);
+    }
+    if let Err(e) = store::dir_init() {
+        eprintln!("目录初始化失败: {e}");
+        std::process::exit(1);
+    }
+    let _ = logger::init(std::path::Path::new("log"));
+    let cfg = config::load_config(std::path::Path::new("Config.ini"));
+    let cmd_list = commands::load_commands(std::path::Path::new("db/commands.json"));
+    let topic_history = store::load_topic_history(std::path::Path::new("db/topic_history.json"));
+    let sub_cfg = store::SubscribeConfig::load(std::path::Path::new("db/subscribe_config.json"));
+    log::info!(
+        "rs_dash {} 启动 appid={} eqpid={}",
+        version::APP_VERSION,
+        cfg.appid,
+        cfg.eqpid
+    );
+
     application()
         .with_assets(assets::Assets)
-        .run(|cx| {
+        .run(move |cx| {
             init(cx);
-            open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| HelloWorld))
-                .expect("failed to open window");
+            apply_dark_theme(cx);
+
+            let app_state = cx.new(|_| {
+                AppState::new(
+                    cmd_list,
+                    topic_history,
+                    sub_cfg.subscribe_all,
+                    sub_cfg.subscribe_result,
+                )
+            });
+            let (req_tx, req_rx) = async_channel::unbounded::<MqttRequest>();
+            // 保活：Sender 必须存活到进程退出，否则 worker 会立刻收到通道关闭并退出。
+            // Task 8 起由 RootView/StatusBar 持有该句柄。
+            let _mqtt = MqttHandle::new(req_tx);
+            let events = mqtt_worker::start(req_rx);
+
+            // MQTT 事件 → AppState（UI 桥接任务）
+            cx.spawn({
+                let state = app_state.clone();
+                async move |cx| {
+                    while let Ok(ev) = events.recv().await {
+                        cx.update(|cx| {
+                            state.update(cx, |s, cx| {
+                                match ev {
+                                    MqttEvent::Connecting => s.conn = ConnState::Connecting,
+                                    MqttEvent::Connected {
+                                        host,
+                                        port,
+                                        client_id,
+                                    } => {
+                                        s.conn = ConnState::Connected;
+                                        s.host = host;
+                                        s.port = port;
+                                        s.client_id = client_id;
+                                        s.started_at = Some(std::time::Instant::now());
+                                        s.discovery.clear();
+                                    }
+                                    MqttEvent::Disconnected => {
+                                        s.conn = ConnState::Disconnected;
+                                        s.started_at = None;
+                                        s.discovery.clear();
+                                    }
+                                    MqttEvent::Message { topic, payload } => {
+                                        if !s.echo.suppressed(&topic, &payload) {
+                                            s.push_entry(topic.clone(), payload.clone(), 0, false);
+                                            if s.discovery.on_message(&topic, &payload) {
+                                                log::info!("发现设备: {topic}");
+                                            }
+                                        }
+                                    }
+                                    MqttEvent::ThreadDead => {
+                                        s.conn = ConnState::Disconnected;
+                                        s.started_at = None;
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+
+            // 1s 状态栏刷新（时长/速率）
+            cx.spawn({
+                let state = app_state.clone();
+                async move |cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(1))
+                            .await;
+                        cx.update(|cx| {
+                            state.update(cx, |s, cx| {
+                                s.prune_rate();
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+
+            let status = cx.new(|_| widgets::status_bar::StatusBarView::new());
+            open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1200.), px(800.)),
+                        cx,
+                    ))),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|_| RootView {
+                        state: app_state.clone(),
+                        status,
+                    })
+                },
+            )
+            .expect("failed to open window");
         });
+}
+
+/// v1 固定暗色主题
+fn apply_dark_theme(cx: &mut App) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    Theme::change(ThemeMode::Dark, None, cx);
 }

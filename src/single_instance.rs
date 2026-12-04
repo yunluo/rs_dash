@@ -1,0 +1,22 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// CreateMutexW 单实例保护；返回 false 表示已有实例在运行。
+///
+/// 命名的 mutex 句柄随进程存活（不主动关闭），进程退出时由系统回收。
+pub fn acquire() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let exe = std::env::current_exe().unwrap_or_default();
+    let mut hasher = DefaultHasher::new();
+    exe.to_string_lossy().hash(&mut hasher);
+    let name: Vec<u16> = format!("rs_dash_{{{:016x}}}", hasher.finish())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
