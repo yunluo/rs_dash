@@ -371,8 +371,52 @@ fn subscribe_result_checkbox(
         })
 }
 
-// Task 14 将替换为真实现。
-pub fn open_about_dialog(_window: &mut Window, _cx: &mut App) {}
+/// 关于对话框（对齐 mqtt_dash AboutDialog 的信息结构）
+pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let border = cx.theme().colors.border;
+        dialog
+            .title("关于软件")
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        Label::new(format!("rs_dash v{}", crate::version::APP_VERSION))
+                            .id("about-version")
+                            .text_size(px(14.)),
+                    )
+                    .child(Label::new("MQTT 智能化客户端（Rust 版）").id("about-sub"))
+                    .child(Label::new("技术栈：Rust · gpui-kit · rumqttc").id("about-stack"))
+                    .child(Label::new("兼容：py_agent / rs_agent").id("about-compat"))
+                    .child(Label::new("作者：52190675").id("about-author"))
+                    .child(div().border_t_1().border_color(border))
+                    .child(Label::new("使用说明").id("about-help-title"))
+                    .child(Label::new("① 连接：菜单栏 连接 → MQTT 连接").id("about-help-1"))
+                    .child(
+                        Label::new("② 发布：底部输入主题与消息内容，Enter 发送")
+                            .id("about-help-2"),
+                    )
+                    .child(
+                        Label::new("③ 命令：双击左侧命令图标，带参数命令自动弹窗")
+                            .id("about-help-3"),
+                    )
+                    .child(
+                        Label::new("④ 主题发现：工具 → 主题发现，状态栏「主题」查看设备")
+                            .id("about-help-4"),
+                    )
+                    .child(
+                        Label::new("⑤ 远程运维：向设备主题下发 cmd:sysinfo 等命令")
+                            .id("about-help-5"),
+                    ),
+            )
+            .footer(DialogFooter::new().child(
+                Button::new("about-close").label("关闭").on_click(|_, window, cx| {
+                    window.close_dialog(cx);
+                }),
+            ))
+    });
+}
 
 // ============================================
 // 快捷命令：激活 / 参数 / 编辑 / 管理

@@ -18,6 +18,13 @@ use gpui_kit::*;
 use state::{AppState, ConnState};
 use std::time::Duration;
 
+gpui_kit::actions!(rs_dash, [FocusSearch]);
+
+/// Ctrl+F 的聚焦目标（由 MessageLogView 注册）
+pub struct SearchTarget(pub Option<gpui::Entity<gpui_kit::component::input::InputState>>);
+
+impl gpui::Global for SearchTarget {}
+
 fn main() {
     if !single_instance::acquire() {
         eprintln!("rs_dash 已在运行");
@@ -44,6 +51,23 @@ fn main() {
         .run(move |cx| {
             init(cx);
             apply_dark_theme(cx);
+
+            // Ctrl+F：聚焦消息日志搜索框（全局动作 + 全局路由，焦点在任何面板都生效）
+            cx.bind_keys([KeyBinding::new("ctrl-f", FocusSearch, None)]);
+            cx.on_action(|_: &FocusSearch, cx| {
+                let Some(target) = cx.try_global::<SearchTarget>().and_then(|g| g.0.clone()) else {
+                    return;
+                };
+                // 动作派发发生在窗口更新栈内，直接 update 会失败 → 推迟到本轮 effect 末尾
+                cx.defer(move |cx| {
+                    let Some(handle) = cx.active_window() else {
+                        return;
+                    };
+                    let _ = handle.update(cx, move |_, window, cx| {
+                        target.update(cx, |s, cx| s.focus_handle(cx).focus(window, cx));
+                    });
+                });
+            });
 
             let app_state = cx.new(|_| {
                 AppState::new(

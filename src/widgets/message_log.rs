@@ -43,6 +43,9 @@ impl MessageLogView {
 
         let list = ListState::new(0, ListAlignment::Top, px(300.));
 
+        // 注册为 Ctrl+F 的聚焦目标
+        cx.set_global(crate::SearchTarget(Some(search.clone())));
+
         // 搜索词变化：重置高亮导航
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
