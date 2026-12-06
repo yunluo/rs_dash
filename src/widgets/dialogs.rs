@@ -14,9 +14,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-const DEFAULT_HOST: &str = "10.89.65.196";
-const DEFAULT_PORT: &str = "1883";
-const DEFAULT_KEEPALIVE: &str = "60";
+// 连接缺省凭据（用户要求保持硬编码；服务器/端口/心跳已改为「工具 → 设置」录入，
+// 存 db/settings.json，连接对话框从这里取默认值）
 const DEFAULT_USER: &str = "52190675";
 const DEFAULT_PASS: &str = "52190675.";
 
@@ -30,6 +29,104 @@ fn field(label: &'static str, input: &gpui::Entity<InputState>) -> impl IntoElem
                 .child(Label::new(label).id(format!("field-label-{label}"))),
         )
         .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+}
+
+/// 设置对话框：录入原硬编码的地址类配置，存 db/settings.json。
+/// 回车（on_ok）= 保存；校验不过不关窗。
+pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Entity<AppState>) {
+    let (host_s, port_s, keepalive_s, screen_s) = {
+        let s = state.read(cx);
+        (
+            s.settings.host.clone(),
+            s.settings.port.to_string(),
+            s.settings.keepalive.to_string(),
+            s.settings.screen_base_url.clone(),
+        )
+    };
+
+    let host = cx.new(|cx| InputState::new(window, cx).default_value(host_s));
+    let port = cx.new(|cx| InputState::new(window, cx).default_value(port_s));
+    let keepalive = cx.new(|cx| InputState::new(window, cx).default_value(keepalive_s));
+    let screen = cx.new(|cx| InputState::new(window, cx).default_value(screen_s));
+
+    let first_focus = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_focus.replace(false) {
+            host.focus_handle(cx).focus(window, cx);
+        }
+
+        type ConfirmFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+        let confirm_save: ConfirmFn = {
+            let host_v = host.clone();
+            let port_v = port.clone();
+            let keepalive_v = keepalive.clone();
+            let screen_v = screen.clone();
+            let state_ok = state.clone();
+            Rc::new(move |_window, cx| {
+                let host = host_v.read(cx).value().trim().to_string();
+                if host.is_empty() {
+                    return false;
+                }
+                let port = match port_v.read(cx).value().trim().parse::<u16>() {
+                    Ok(p) if p > 0 => p,
+                    _ => return false, // 端口须为 1–65535
+                };
+                let keepalive = match keepalive_v.read(cx).value().trim().parse::<u64>() {
+                    Ok(k) if k >= 10 => k,
+                    _ => return false, // 心跳至少 10 秒
+                };
+                let screen_base_url = screen_v.read(cx).value().trim().to_string();
+                state_ok.update(cx, |s, cx| {
+                    s.settings.host = host;
+                    s.settings.port = port;
+                    s.settings.keepalive = keepalive;
+                    s.settings.screen_base_url = screen_base_url;
+                    cx.notify();
+                });
+                if let Err(e) =
+                    state_ok.read(cx).settings.save(std::path::Path::new("db/settings.json"))
+                {
+                    log::warn!("保存设置失败: {e}");
+                }
+                true
+            })
+        };
+
+        dialog
+            .title("设置")
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(field("服务器", &host))
+                    .child(field("端口", &port))
+                    .child(field("心跳(秒)", &keepalive))
+                    .child(field("截图URL", &screen)),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(Button::new("settings-cancel").label("取消").on_click(
+                        |_, window, cx| {
+                            window.close_dialog(cx);
+                        },
+                    ))
+                    .child(
+                        Button::new("settings-ok")
+                            .primary()
+                            .label("保存")
+                            .on_click({
+                                let confirm_save = confirm_save.clone();
+                                move |_, window, cx| {
+                                    if confirm_save(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
+                                }
+                            }),
+                    ),
+            )
+            // 回车默认保存
+            .on_ok(move |_, window, cx| confirm_save(window, cx))
+    });
 }
 
 /// MQTT 连接对话框（重复打开允许重新配置并重连）
@@ -50,10 +147,11 @@ pub fn open_connect_dialog(
                 p.username.clone().unwrap_or_default(),
                 p.password.clone().unwrap_or_default(),
             ),
+            // 无上次连接记录 → 用「工具 → 设置」里保存的缺省值
             None => (
-                DEFAULT_HOST.to_string(),
-                DEFAULT_PORT.to_string(),
-                DEFAULT_KEEPALIVE.to_string(),
+                s.settings.host.clone(),
+                s.settings.port.to_string(),
+                s.settings.keepalive.to_string(),
                 gen_client_id(),
                 DEFAULT_USER.to_string(),
                 DEFAULT_PASS.to_string(),

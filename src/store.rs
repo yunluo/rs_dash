@@ -67,6 +67,50 @@ impl SubscribeConfig {
     }
 }
 
+/// 应用设置（db/settings.json）：原先硬编码在代码里的地址改为设置界面录入。
+/// 缺省值即原硬编码值；`#[serde(default)]` 保证旧文件缺字段时向后兼容。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// MQTT 默认服务器（连接对话框缺省值）
+    pub host: String,
+    /// MQTT 默认端口
+    pub port: u16,
+    /// MQTT 默认心跳（秒）
+    pub keepalive: u64,
+    /// 截图回包拼接的基础 URL（留空则不生成截图链接）
+    pub screen_base_url: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            host: "10.89.65.196".to_string(),
+            port: 1883,
+            keepalive: 60,
+            screen_base_url: "http://10.89.48.101:8080".to_string(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_default(),
+            _ => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+}
+
 /// 启动目录初始化：db/ log/ 必须存在（等价 mqtt_dash dir_init）
 pub fn dir_init() -> anyhow::Result<()> {
     std::fs::create_dir_all("db")?;
@@ -145,5 +189,32 @@ mod tests {
         SubscribeConfig { subscribe_all: true, subscribe_result: false }.save(&path).unwrap();
         let cfg = SubscribeConfig::load(&path);
         assert!(cfg.subscribe_all && !cfg.subscribe_result);
+    }
+
+    #[test]
+    fn settings_roundtrip_and_backward_compat() {
+        let dir = std::env::temp_dir().join("rs_dash_test_store");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let _ = std::fs::remove_file(&path);
+        // 缺文件 → 默认值（即原硬编码值）
+        assert_eq!(Settings::load(&path), Settings::default());
+        // 保存后读回一致
+        let s = Settings {
+            host: "10.0.0.9".into(),
+            port: 1884,
+            keepalive: 120,
+            screen_base_url: "http://10.1.1.1:9999".into(),
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+        // 旧版缺字段文件 → serde(default) 兼容
+        std::fs::write(&path, r#"{"host":"10.0.0.1"}"#).unwrap();
+        let legacy = Settings::load(&path);
+        assert_eq!(legacy.host, "10.0.0.1");
+        assert_eq!(legacy.port, 1883);
+        // 损坏文件 → 回落默认
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
     }
 }

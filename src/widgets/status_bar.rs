@@ -4,7 +4,7 @@ use crate::version::APP_VERSION;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{h_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 
 /// 群组内设备数超过该阈值时，显示名去掉「群组_」前缀（对齐 mqtt_dash）
@@ -79,6 +79,11 @@ impl Render for StatusBarView {
         let discovery_count = s.discovery.total();
         let fav_count = s.commands.iter().filter(|c| c.favorite).count();
         let state_menu = self.state.clone();
+        let screen_state = self.state.clone();
+        let screen_tooltip = s
+            .screen_url
+            .clone()
+            .unwrap_or_else(|| "截图链接（发送 cmd:screen 后自动更新）".to_string());
 
         h_flex()
             .w_full()
@@ -111,6 +116,8 @@ impl Render for StatusBarView {
                     } else {
                         format!("主题({discovery_count})")
                     })
+                    // 对齐 mqtt_dash：原版该按钮带此 tooltip
+                    .tooltip("点击查看发现的在线Agent（可搜索 IP / 设备名）")
                     .dropdown_menu({
                         let state = state_menu.clone();
                         move |menu, window, cx| {
@@ -229,6 +236,8 @@ impl Render for StatusBarView {
                 Button::new("btn-favorites")
                     .ghost()
                     .label(format!("常用({fav_count})"))
+                    // 对齐 mqtt_dash：原版该按钮带此 tooltip
+                    .tooltip("点击查看常用命令")
                     .dropdown_menu({
                         let state = state_menu.clone();
                         move |menu, _, cx| {
@@ -259,6 +268,30 @@ impl Render for StatusBarView {
                                 ));
                             }
                             menu
+                        }
+                    }),
+            )
+            // 截图：tooltip=最近截图 URL，点击用系统默认程序打开（对齐 mqtt_dash btn_screen）
+            .child(
+                Button::new("btn-screen")
+                    .ghost()
+                    .label("截图")
+                    .tooltip(screen_tooltip)
+                    .on_click({
+                        let screen_state = screen_state.clone();
+                        move |_, window, cx| {
+                            match screen_state.read(cx).screen_url.clone() {
+                                Some(url) => crate::win32::open_url(&url),
+                                None => {
+                                    window.open_alert_dialog(cx, move |alert, _, _| {
+                                        alert
+                                            .title("截图")
+                                            .description(
+                                                "暂无截图链接——向独立机台发送 cmd:screen 后自动更新",
+                                            )
+                                    });
+                                }
+                            }
                         }
                     }),
             )

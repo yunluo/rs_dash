@@ -25,6 +25,33 @@ fn truncate_payload(payload: String) -> String {
     out.push_str(&format!("\n…[已截断，原始 {} 字节]", original_len));
     out
 }
+
+/// 截图回包前缀（与 mqtt_dash `_SCREEN_PREFIX` 一致）
+const SCREEN_PREFIX: &str = "screenshot uploaded: ";
+
+/// 检查消息是否为独立机台的截图回包，返回拼好基础地址的截图 URL。
+///
+/// 原版规则（mqtt_dash `_update_screen_url`）：topic 恰为 5 段（独立机台
+/// `eqp_id/xxx/xxx/xxx/xxx`），payload 含前缀，路径截到首个引号/去首斜杠。
+/// 基础地址为空视为禁用截图链接。
+pub fn extract_screen_url(topic: &str, payload: &str, base: &str) -> Option<String> {
+    if base.trim().is_empty() || topic.split('/').count() != 5 {
+        return None;
+    }
+    let idx = payload.find(SCREEN_PREFIX)?;
+    let raw = &payload[idx + SCREEN_PREFIX.len()..];
+    let path = raw
+        .split(['"', '\''])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .trim_start_matches('/')
+        .to_string();
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", base.trim_end_matches('/'), path))
+}
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +108,10 @@ pub struct AppState {
     pub auto_result_subs: Vec<String>,
     /// 当前主题名（持久化在 db/theme.json；切换入口在「程式 → 主题」）
     pub current_theme: String,
+    /// 应用设置（db/settings.json 持久化；编辑入口在「工具 → 设置」）
+    pub settings: crate::store::Settings,
+    /// 最近一次截图回包拼出的 URL（状态栏「截图」按钮的 tooltip 与打开目标）
+    pub screen_url: Option<String>,
 
     pub draft: Option<DraftFill>,
 }
@@ -116,6 +147,8 @@ impl AppState {
             subscriptions: Vec::new(),
             auto_result_subs: Vec::new(),
             current_theme: String::new(),
+            settings: crate::store::Settings::default(),
+            screen_url: None,
             draft: None,
         }
     }
@@ -349,6 +382,43 @@ mod tests {
         // t/1 已刷新为最新 → 下一个淘汰的是 t/2 而不是 t/1
         let (_, unsub) = s.auto_subscribe_result("t/51");
         assert_eq!(unsub.as_deref(), Some("t/2/result"));
+    }
+
+    #[test]
+    fn extract_screen_url_matches_mqtt_dash_rules() {
+        let base = "http://10.89.48.101:8080";
+        // 5 段主题 + 前缀 → 拼 URL（路径在前，引号/单引号截断其后内容）
+        let payload = "screenshot uploaded: screens/eqp1/a.png \"taken\"";
+        assert_eq!(
+            extract_screen_url("eqp1/line/station/dev/cam", payload, base).as_deref(),
+            Some("http://10.89.48.101:8080/screens/eqp1/a.png")
+        );
+        // 路径带首斜杠
+        let payload2 = "screenshot uploaded: /x/y.png";
+        assert_eq!(
+            extract_screen_url("a/b/c/d/e", payload2, base).as_deref(),
+            Some("http://10.89.48.101:8080/x/y.png")
+        );
+        // 单引号截断
+        assert_eq!(
+            extract_screen_url("a/b/c/d/e", "screenshot uploaded: x.png '12:00'", base)
+                .as_deref(),
+            Some("http://10.89.48.101:8080/x.png")
+        );
+        // 4 段主题（非独立机台）→ 忽略
+        assert!(extract_screen_url("ha01/py_agent/result", payload, base).is_none());
+        // 无前缀 → 忽略
+        assert!(extract_screen_url("a/b/c/d/e", "hello world", base).is_none());
+        // 前缀后为空 → 忽略
+        assert!(extract_screen_url("a/b/c/d/e", "screenshot uploaded:   ", base).is_none());
+        // 基础地址留空 → 禁用
+        assert!(extract_screen_url("a/b/c/d/e", payload, "").is_none());
+        // 基础地址带尾斜杠 → 不产生双斜杠
+        assert_eq!(
+            extract_screen_url("a/b/c/d/e", "screenshot uploaded: x.png", "http://h:1/")
+                .as_deref(),
+            Some("http://h:1/x.png")
+        );
     }
 
     #[test]

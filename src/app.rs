@@ -166,6 +166,7 @@ impl RootView {
                     .label("工具")
                     .dropdown_menu({
                         let mqtt = self.mqtt.clone();
+                        let settings_state = self.state.clone();
                         move |menu, _, _| {
                             menu.item(PopupMenuItem::new("主题发现").on_click({
                                 let mqtt = mqtt.clone();
@@ -175,6 +176,17 @@ impl RootView {
                                 PopupMenuItem::new("全屏显示")
                                     .on_click(|_, window, _| window.toggle_fullscreen()),
                             )
+                            .separator()
+                            .item(PopupMenuItem::new("设置").on_click({
+                                let settings_state = settings_state.clone();
+                                move |_, window, cx| {
+                                    crate::widgets::dialogs::open_settings_dialog(
+                                        window,
+                                        cx,
+                                        settings_state.clone(),
+                                    );
+                                }
+                            }))
                         }
                     }),
             )

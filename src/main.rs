@@ -75,6 +75,8 @@ fn main() {
             let saved_theme = store::load_theme_name(std::path::Path::new("db/theme.json"))
                 .unwrap_or_default();
             let current_theme = theme::apply_named(&saved_theme, cx);
+            // 应用设置：地址类配置（db/settings.json；缺省 = 原硬编码值）
+            let settings = store::Settings::load(std::path::Path::new("db/settings.json"));
 
             // Ctrl+F：聚焦消息日志搜索框（全局动作 + 全局路由，焦点在任何面板都生效）
             // F11：切换全屏（标题栏也有「全屏」按钮）
@@ -119,7 +121,11 @@ fn main() {
                     sub_cfg.subscribe_result,
                 )
             });
-            app_state.update(cx, |s, _| s.current_theme = current_theme.to_string());
+            app_state.update(cx, |s, _| {
+                s.current_theme = current_theme.to_string();
+                // 恢复应用设置（缺省值 = 原硬编码地址）
+                s.settings = settings;
+            });
             let (req_tx, req_rx) = async_channel::unbounded::<MqttRequest>();
             // 保活：Sender 必须存活到进程退出，否则 worker 会立刻收到通道关闭并退出。
             // 由 RootView/StatusBar 持有该句柄。
@@ -182,6 +188,14 @@ fn main() {
                                                 if s.discovery.on_message(&topic, &payload) {
                                                     log::info!("发现设备: {topic}");
                                                 }
+                                            }
+                                            // 截图回包捕获（独立机台 5 段主题 + 固定前缀）
+                                            if let Some(url) = state::extract_screen_url(
+                                                &topic,
+                                                &payload,
+                                                &s.settings.screen_base_url,
+                                            ) {
+                                                s.screen_url = Some(url);
                                             }
                                         }
                                         MqttEvent::ThreadDead => {
