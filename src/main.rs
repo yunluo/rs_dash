@@ -150,6 +150,8 @@ fn main() {
                 let state = app_state.clone();
                 async move |cx| {
                     while let Ok(first) = events.recv().await {
+                        // ThreadDead 需要在批处理结束后弹框（弹框需要 Window，批内拿不到）
+                        let mut thread_dead = false;
                         cx.update(|cx| {
                             state.update(cx, |s, cx| {
                                 let mut pending = Some(first);
@@ -201,11 +203,27 @@ fn main() {
                                         MqttEvent::ThreadDead => {
                                             s.conn = ConnState::Disconnected;
                                             s.started_at = None;
+                                            s.discovery.clear();
+                                            thread_dead = true;
                                         }
                                     }
                                 }
                                 cx.notify();
                             });
+                            // MQTT 线程异常退出（终态）：弹框告知，不能无声无息
+                            if thread_dead {
+                                if let Some(handle) = cx.active_window() {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        window.open_alert_dialog(cx, move |alert, _, _| {
+                                            alert
+                                                .title("MQTT 线程已停止")
+                                                .description(
+                                                    "MQTT 后台线程发生异常并已退出（不可恢复）。\n请重启 rs_dash 后重新连接。",
+                                                )
+                                        });
+                                    });
+                                }
+                            }
                         });
                         // 批间让出：给绘制与 1s 定时器执行机会
                         cx.background_executor()

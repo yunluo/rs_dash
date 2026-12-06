@@ -158,12 +158,18 @@ pub fn is_protected_dir(path: &str) -> bool {
 }
 
 /// 从 payload 提取 `cmd:delete_file|<path>` 的目标路径（前缀大小写不敏感）。
+///
+/// 必须用 `get` 而不是 `p[..n]`：前缀长 16 字节，普通中文消息的字节长度
+/// 很容易 ≥16 且第 16 字节落在多字节字符中间——切片会 panic（发布路径
+/// 每次都会调用本函数，属于崩溃级缺陷）。
 pub fn delete_file_target(payload: &str) -> Option<String> {
     const PREFIX: &str = "cmd:delete_file|";
     let p = payload.trim();
-    if p.len() < PREFIX.len() || !p[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    let head = p.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
         return None;
     }
+    // 前缀匹配成功 ⇒ 前 16 字节全为 ASCII ⇒ 后续切片必在字符边界上，安全
     Some(p[PREFIX.len()..].trim().to_string())
 }
 
@@ -469,6 +475,27 @@ mod tests {
         // 缺 kind/type 仍回落 string，不再整份文件解析失败
         let bare: CmdParam = serde_json::from_str(r#"{"name":"x","label":"y"}"#).unwrap();
         assert_eq!(bare.kind, ParamKind::String);
+    }
+
+    #[test]
+    fn delete_file_target_no_panic_on_multibyte_payload() {
+        // 回归：第 16 字节落在多字节字符中间时不得 panic（发布路径每次都会调用）。
+        // "通知：设备已重启" = 24 字节，字符边界在 3/6/9/12/15/18/21，16 不在其上。
+        assert_eq!(delete_file_target("通知：设备已重启"), None);
+        // 长度不足前缀的多字节 payload
+        assert_eq!(delete_file_target("汉字内容"), None);
+        // 边界恰好对齐的多字节 payload 也不误判
+        assert_eq!(delete_file_target("汉字汉字汉字汉字汉字汉字"), None);
+        // 正常提取不受影响
+        assert_eq!(
+            delete_file_target("cmd:delete_file|C:\\temp.txt").as_deref(),
+            Some("C:\\temp.txt")
+        );
+        // 前缀后紧跟中文路径
+        assert_eq!(
+            delete_file_target("cmd:delete_file|D:\\数据\\文件.txt").as_deref(),
+            Some("D:\\数据\\文件.txt")
+        );
     }
 
     #[test]

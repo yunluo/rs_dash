@@ -96,7 +96,11 @@ impl Default for Settings {
 impl Settings {
     pub fn load(path: &Path) -> Self {
         match std::fs::read(path) {
-            Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                // 损坏的设置文件静默回落默认值会让「连不上 broker」难以排查
+                log::warn!("settings.json 解析失败，使用默认设置: {e}");
+                Self::default()
+            }),
             _ => Self::default(),
         }
     }

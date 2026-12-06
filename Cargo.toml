@@ -34,6 +34,10 @@ anyhow = "1"
 # 把 assets/app.ico 嵌入 exe 资源（build.rs，仅 Windows 目标）
 winresource = "0.1"
 
+[lints.clippy]
+# unsafe 块必须带 SAFETY 注释（当前 2 处均已合规，防止将来新增时漏写）
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
 lto = "thin"
 strip = true
