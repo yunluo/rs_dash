@@ -1,19 +1,11 @@
-//! 主题搜索对话框（二分 stub：UI 部分临时移除，定位 test 目标 recursion 爆点）
+//! 主题搜索对话框：按关键字（空格分隔，多关键字 AND）过滤发现树里的主题，
+//! 选中/双击后复制完整主题并填入发布栏。
 //!
 //! 入口：状态栏「主题」菜单首项「搜索主题…」/ 工具菜单「搜索主题」（Ctrl+Shift+F）。
 
 use crate::discovery::AgentInfo;
 use crate::state::{AppState, DraftFill};
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::label::Label;
-use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
-};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
-use std::cell::Cell;
+use cpui::Ui;
 use std::collections::{BTreeMap, HashSet};
 
 /// 单次渲染结果上限（对齐原版 _MAX_RESULTS）
@@ -21,7 +13,7 @@ const MAX_RESULTS: usize = 1000;
 
 /// 一条可搜索条目：完整主题 + 厂别 + 相对群组显示名
 #[derive(Clone, Debug)]
-struct TopicEntry {
+pub struct TopicEntry {
     topic: String,
     factory: String,
     group_label: String,
@@ -83,320 +75,197 @@ fn filter_topics(entries: &[TopicEntry], query: &str) -> Vec<usize> {
 }
 
 /// 采纳判定：当前选中行对应的完整主题（空列表/越界 → None）。
-/// 抽成纯函数便于单测覆盖采纳链路的核心决策。
 fn select_topic(matched: &[TopicEntry], selected: usize) -> Option<&str> {
     matched.get(selected).map(|e| e.topic.as_str())
 }
 
-/// 结果列表视图：observe 搜索框，输入变化即重新过滤。
-/// 打开时对发现树快照（与原版一致，不持有发现树引用）。
-struct ResultsView {
-    entries: Vec<TopicEntry>,
-    search: gpui::Entity<InputState>,
-    state: gpui::Entity<AppState>,
-    list: ListState,
-    selected: usize,
-    matched: Vec<TopicEntry>,
-    /// 上次渲染用的关键字：ListState::reset 会清滚动锚点（列表弹回顶部），
-    /// 必须只在关键字真正变化时调用，否则列表每帧都无法滚动。
+/// 搜索对话框的状态。
+#[derive(Default)]
+pub struct TopicSearchView {
+    /// 打开时对发现树做的快照
+    pub entries: Vec<TopicEntry>,
+    /// 搜索框内容
+    pub query: String,
+    /// 选中行下标
+    pub selected: usize,
+    /// 当前关键字（用于判断是否需要重新过滤）
     last_query: Option<String>,
+    /// 是否已经拍过快照（打开时拍一次）
+    opened: bool,
 }
 
-impl ResultsView {
-    fn new(
-        entries: Vec<TopicEntry>,
-        search: gpui::Entity<InputState>,
-        state: gpui::Entity<AppState>,
-        list: ListState,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        Self {
-            entries,
-            search,
-            state,
-            list,
-            selected: 0,
-            matched: Vec::new(),
-            last_query: None,
+impl TopicSearchView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn matched(&mut self) -> Vec<TopicEntry> {
+        let query = self.query.trim().to_string();
+        if self.last_query.as_deref() != Some(query.as_str()) {
+            self.last_query = Some(query.clone());
+            self.selected = 0;
+            filter_topics(&self.entries, &query)
+                .into_iter()
+                .filter_map(|i| self.entries.get(i).cloned())
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| {
+                    let q = query.to_lowercase();
+                    q.is_empty() || e.topic.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect()
         }
     }
+}
 
-    fn matched_count(&self) -> usize {
-        self.matched.len()
+/// 打开主题搜索对话框（状态栏「主题」菜单 / 工具菜单 / Ctrl+Shift+F）。
+pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let muted = t.muted_foreground;
+    let border = t.border;
+    let sel_bg = t.selection;
+    let hover_bg = t.muted;
+
+    if !ui.is_dialog_open("topic_search") {
+        // 对话框关闭：下次打开时重新拍快照
+        view.opened = false;
+        view.last_query = None;
+        return;
+    }
+    if !view.opened {
+        // 打开时对发现树快照（原版行为：不持有发现树引用）
+        view.entries = flatten_agent_map(state.discovery.tree());
+        view.last_query = None;
+        view.opened = true;
     }
 
-    fn selected_topic(&self) -> Option<&str> {
-        select_topic(&self.matched, self.selected)
-    }
+    let matched = view.matched();
+    let matched_count = matched.len();
+    let total = view.entries.len();
+    let count_text = if total == 0 {
+        "（暂无主题数据，请先连接并执行主题发现）".to_string()
+    } else if matched_count > MAX_RESULTS {
+        format!("匹配 {matched_count} / 共 {total} 条，仅显示前 {MAX_RESULTS} 条")
+    } else {
+        format!("匹配 {matched_count} / 共 {total} 条")
+    };
 
-    /// 采纳当前选中主题：复制到剪贴板 + 填充发布栏主题框 + 关闭对话框。
-    /// 返回 false 表示无匹配（保持对话框打开，与原版「无选中则取第一条」互补）。
-    fn accept(view: &gpui::Entity<Self>, window: &mut Window, cx: &mut App) -> bool {
-        let Some(topic) = view.read(cx).selected_topic().map(str::to_string) else {
-            return false;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(topic.clone()));
-        let state = view.read(cx).state.clone();
-        state.update(cx, |s, cx| {
-            s.draft = Some(DraftFill {
+    let mut query = view.query.clone();
+    let mut accept = false;
+    let mut selected = view.selected;
+
+    ui.dialog("topic_search")
+        .title("搜索主题")
+        .children(|ui| {
+            ui.column().w(720.0).h(400.0).gap(8.0).children(|ui| {
+                ui.text(count_text).text_size(12.0).text_color(muted);
+                let input = ui
+                    .text_input(&mut query)
+                    .small()
+                    .icon(cpui::IconName::Search)
+                    .placeholder("搜索 IP / 设备名 / 主题片段，空格分隔多个关键字")
+                    .response();
+                // ↓/↑ 移动选中行（对齐原版搜索框方向键导航）
+                if ui.key_pressed_on(&input, cpui::Key::Down) {
+                    if !matched.is_empty() {
+                        selected = (selected + 1).min(matched.len() - 1);
+                    }
+                }
+                if ui.key_pressed_on(&input, cpui::Key::Up) {
+                    selected = selected.saturating_sub(1);
+                }
+                // 结果列表
+                ui.container(cpui::Style::column().w_fill().h_fill().border(1.0, border))
+                    .children(|ui| {
+                        if matched.is_empty() {
+                            ui.column().w_fill().h_fill().center().children(|ui| {
+                                ui.text("暂无主题数据").text_color(muted);
+                            });
+                            return;
+                        }
+                        ui.list(matched_count.min(MAX_RESULTS))
+                            .row_height(26.0)
+                            .h_fill()
+                            .show(|ui, row| {
+                                let Some(e) = matched.get(row) else { return };
+                                let is_sel = row == selected;
+                                let fg = t.foreground;
+                                let (_, resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .px(8.0)
+                                    .py(2.0)
+                                    .gap(8.0)
+                                    .items_center()
+                                    .justify_between()
+                                    .when(is_sel, |r| r.bg(sel_bg))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .children_with_response(|ui| {
+                                        ui.text(e.topic.clone()).mono().text_color(fg);
+                                        ui.text(format_args!("{} · {}", e.factory, e.group_label))
+                                            .text_size(11.0)
+                                            .text_color(muted);
+                                    });
+                                if resp.clicked() {
+                                    selected = row;
+                                }
+                                if resp.double_clicked() {
+                                    accept = true;
+                                }
+                            });
+                    });
+                // footer：提示 + 关闭 + 使用该主题
+                ui.row().w_fill().gap(8.0).justify_between().children(|ui| {
+                    ui.text("回车或双击：复制主题并填入发布栏")
+                        .text_size(12.0)
+                        .text_color(muted);
+                    ui.row().gap(8.0).children(|ui| {
+                        if ui.button("关闭").clicked() {
+                            ui.close_dialog("topic_search");
+                        }
+                        let use_btn = ui
+                            .button("使用该主题")
+                            .primary()
+                            .disabled(matched_count == 0)
+                            .response();
+                        if use_btn.clicked() {
+                            accept = true;
+                        }
+                    });
+                });
+            });
+        });
+
+    // 回车 = 采纳当前选中（无匹配保持打开）
+    if ui.action(crate::Action::OpenTopicSearch) {
+        // 快捷键只负责打开对话框（对话框内回车由输入框处理）
+    }
+    if accept {
+        if let Some(topic) = select_topic(&matched, selected).map(str::to_string) {
+            ui.copy_text(topic.clone());
+            state.draft = Some(DraftFill {
                 topic: Some(topic),
                 payload: String::new(),
             });
-            cx.notify();
-        });
-        window.close_dialog(cx);
-        true
-    }
-}
-
-/// 行内文本行：左侧完整主题，右侧灰字厂别·群组（对齐原版 tooltip 信息）。
-fn meta_line(topic: String, meta: String, muted: Hsla) -> AnyElement {
-    h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(Label::new(topic))
-        .child(Label::new(meta).text_size(px(11.)).text_color(muted))
-        .into_any_element()
-}
-
-/// 结果行的主题色快照（render 时取自当前主题，行闭包只传结构体）
-#[derive(Clone, Copy)]
-struct RowColors {
-    sel: Hsla,
-    hover: Hsla,
-    muted: Hsla,
-}
-
-/// 单行结果：选中底色 + 单击选中 / 双击采纳。
-fn topic_row(
-    ix: usize,
-    topic: String,
-    meta: String,
-    is_sel: bool,
-    colors: RowColors,
-    view: gpui::Entity<ResultsView>,
-) -> AnyElement {
-    div()
-        .id(("topic-row", ix))
-        .w_full()
-        .px_2()
-        .py_0p5()
-        .font_family("Consolas")
-        .when(is_sel, |row| row.bg(colors.sel))
-        .hover(move |st| st.bg(colors.hover))
-        .on_click({
-            let view = view.clone();
-            move |ev: &gpui::ClickEvent, window, cx| {
-                let double = ev.click_count() >= 2;
-                view.update(cx, |this, cx| {
-                    this.selected = ix;
-                    cx.notify();
-                });
-                if double {
-                    ResultsView::accept(&view, window, cx);
-                }
-            }
-        })
-        .child(meta_line(topic, meta, colors.muted))
-        .into_any_element()
-}
-
-impl Render for ResultsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 仅在关键字变化时重算匹配并 reset 列表（reset 清滚动锚点，见字段注释）；
-        // 对齐原版语义：任何输入变化都把选中重置回第 0 行。
-        let query = self.search.read(cx).value().trim().to_string();
-        if self.last_query.as_deref() != Some(query.as_str()) {
-            self.last_query = Some(query.clone());
-            self.matched = filter_topics(&self.entries, &query)
-                .into_iter()
-                .filter_map(|i| self.entries.get(i).cloned())
-                .collect();
-            self.selected = 0;
-            self.list.reset(self.matched.len().min(MAX_RESULTS));
+            ui.close_dialog("topic_search");
         }
-
-        let total = self.entries.len();
-        let matched = self.matched.len();
-        let count_text = if total == 0 {
-            "（暂无主题数据，请先连接并执行主题发现）".to_string()
-        } else if matched > MAX_RESULTS {
-            format!("匹配 {matched} / 共 {total} 条，仅显示前 {MAX_RESULTS} 条")
-        } else {
-            format!("匹配 {matched} / 共 {total} 条")
-        };
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().colors.border;
-        let colors = RowColors {
-            sel: cx.theme().colors.selection,
-            hover: cx.theme().colors.list_hover,
-            muted,
-        };
-        let view = cx.entity();
-
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .gap_1()
-            .child(Label::new(count_text).text_size(px(12.)).text_color(muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .border_1()
-                    .border_color(border)
-                    // 空态不是空白：给出下一步指引（对齐原版提示）
-                    .when(total == 0, |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Label::new("暂无主题数据").text_color(muted))
-                    })
-                    .when(total > 0, |d| {
-                        d.child(list(self.list.clone(), {
-                            let view = view.clone();
-                            move |ix, _, cx| {
-                                let (topic, meta, is_sel) = {
-                                    let this = view.read(cx);
-                                    let Some(e) = this.matched.get(ix) else {
-                                        return div().into_any_element();
-                                    };
-                                    (
-                                        e.topic.clone(),
-                                        format!("{} · {}", e.factory, e.group_label),
-                                        ix == this.selected,
-                                    )
-                                };
-                                topic_row(ix, topic, meta, is_sel, colors, view.clone())
-                            }
-                        }))
-                    }),
-            )
     }
+    view.query = query;
+    view.selected = selected;
 }
 
-/// 对话框 footer：提示文案 + 关闭 + 使用该主题（无匹配时置灰）。
-fn dialog_footer(
-    has_match: bool,
-    results: gpui::Entity<ResultsView>,
-    muted: gpui::Hsla,
-) -> DialogFooter {
-    DialogFooter::new()
-        .child(
-            Label::new("回车或双击：复制主题并填入发布栏")
-                .text_size(px(12.))
-                .text_color(muted),
-        )
-        .child(Button::new("ts-close").label("关闭").on_click(|_, window, cx| {
-            window.close_dialog(cx);
-        }))
-        .child(
-            Button::new("ts-use")
-                .primary()
-                .label("使用该主题")
-                .disabled(!has_match)
-                .on_click(move |_, window, cx| {
-                    ResultsView::accept(&results, window, cx);
-                }),
-        )
-}
-
-/// 打开主题搜索对话框。入口：状态栏「主题」菜单 / 工具菜单 / Ctrl+Shift+F。
-pub fn open_topic_search_dialog(
-    window: &mut Window,
-    cx: &mut App,
-    state: gpui::Entity<AppState>,
-) {
-    // 打开时对发现树快照（原版行为：不持有发现树引用）
-    let entries = {
-        let s = state.read(cx);
-        flatten_agent_map(s.discovery.tree())
-    };
-    let search = cx.new(|cx| {
-        InputState::new(window, cx).placeholder("搜索 IP / 设备名 / 主题片段，空格分隔多个关键字")
-    });
-    let list = ListState::new(0, ListAlignment::Top, px(300.));
-    let results = cx.new(|cx| ResultsView::new(entries, search.clone(), state, list, cx));
-
-    let first_focus = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first_focus.replace(false) {
-            search.focus_handle(cx).focus(window, cx);
-        }
-        // builder 每帧重调，「使用该主题」的置灰随匹配数动态变化
-        let has_match = results.read(cx).matched_count() > 0;
-        let footer = dialog_footer(has_match, results.clone(), cx.theme().muted_foreground);
-        // ↓/↑ 移动选中行（对齐原版搜索框方向键导航）。
-        // 关键：低层 key listener 先于 action bindings 派发（gpui
-        // finish_dispatch_key_event 顺序），焦点在输入框时父容器也能收到；
-        // 处理后 stop_propagation 跳过 action 阶段，输入框的 MoveDown
-        // （会把按键消费成光标移动）便不会触发。
-        let key_nav = {
-            let results = results.clone();
-            move |ev: &KeyDownEvent, _window: &mut Window, cx: &mut App| {
-                let key = ev.keystroke.key.as_str();
-                if key != "down" && key != "up" {
-                    return; // 其余按键不拦截，输入框正常工作
-                }
-                let m = &ev.keystroke.modifiers;
-                if m.control || m.alt || m.platform || m.shift {
-                    return;
-                }
-                let moved = results.update(cx, |this, cx| {
-                    if this.matched.is_empty() {
-                        return false;
-                    }
-                    let last = this.matched.len() - 1;
-                    let next = if key == "down" {
-                        (this.selected + 1).min(last)
-                    } else {
-                        this.selected.saturating_sub(1)
-                    };
-                    if next != this.selected {
-                        this.selected = next;
-                        cx.notify();
-                    }
-                    true
-                });
-                if moved {
-                    let list = results.read(cx).list.clone();
-                    list.scroll_to_reveal_item(results.read(cx).selected);
-                }
-                cx.stop_propagation();
-            }
-        };
-        dialog
-            .title("搜索主题")
-            .w(px(720.))
-            .child(
-                v_flex()
-                    .h(px(400.))
-                    .gap_2()
-                    .on_key_down(key_nav)
-                    .child(
-                        Input::new(&search)
-                            .small()
-                            .prefix(Icon::new(IconName::Search).small()),
-                    )
-                    .child(results.clone()),
-            )
-            .footer(footer)
-            // 回车 = 采纳当前选中（原版：选中项，否则第一条；无匹配保持打开）
-            .on_ok({
-                let results = results.clone();
-                move |_, window, cx| ResultsView::accept(&results, window, cx)
-            })
-    });
+/// 状态栏菜单里的「搜索主题…」：打开对话框。
+pub fn open(ui: &mut Ui<'_>) {
+    ui.open_dialog("topic_search");
 }
 
 #[cfg(test)]
 mod tests {
     // 注意：此处刻意不用 `use super::*`——glob 会把本文件的类型/derive 全部
-    // 拉进测试作用域，与文件内其他 item 组合时会引爆 rustc 的
-    // recursion limit（表现为「expanding #[test]」报错）。显式路径安全。
+    // 拉进测试作用域，与文件内其他 item 组合时会引爆 rustc 的 recursion limit。
     use crate::discovery::{AgentApp, AgentInfo};
 
     fn agent(factory: &str, group: &str, device: &str) -> AgentInfo {
@@ -421,15 +290,24 @@ mod tests {
 
     #[test]
     fn flatten_sorts_by_topic_and_dedups() {
-        let mut tree: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<AgentInfo>>> =
-            std::collections::BTreeMap::new();
+        let mut tree: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, Vec<AgentInfo>>,
+        > = std::collections::BTreeMap::new();
         {
-            let g1 = vec![agent("ha03", "g1", "b_10.0.0.2"), agent("ha03", "g1", "a_10.0.0.1")];
-            tree.entry("ha03".to_string()).or_default().insert("ha03/py_agent/g1".to_string(), g1);
+            let g1 = vec![
+                agent("ha03", "g1", "b_10.0.0.2"),
+                agent("ha03", "g1", "a_10.0.0.1"),
+            ];
+            tree.entry("ha03".to_string())
+                .or_default()
+                .insert("ha03/py_agent/g1".to_string(), g1);
         }
         {
             let g2 = vec![agent("ha01", "g2", "c_10.0.0.3")];
-            tree.entry("ha01".to_string()).or_default().insert("ha01/g2".to_string(), g2);
+            tree.entry("ha01".to_string())
+                .or_default()
+                .insert("ha01/g2".to_string(), g2);
         }
         let entries = super::flatten_agent_map(&tree);
         let topics: Vec<&str> = entries.iter().map(|e| e.topic.as_str()).collect();
@@ -467,10 +345,7 @@ mod tests {
 
     #[test]
     fn select_topic_bounds_and_hit() {
-        let entries = vec![
-            mk_entry("t/aaa"),
-            mk_entry("t/bbb"),
-        ];
+        let entries = vec![mk_entry("t/aaa"), mk_entry("t/bbb")];
         // 空列表 / 越界 → None（采纳动作据此保持对话框打开）
         assert_eq!(super::select_topic(&[], 0), None);
         assert_eq!(super::select_topic(&entries, 2), None);

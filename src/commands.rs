@@ -229,6 +229,7 @@ pub fn parse_params(text: &str) -> Vec<CmdParam> {
 }
 
 /// 命令集合签名：任一字段变化都要重建列表（面板/管理对话框共用）
+#[allow(dead_code)]
 pub fn commands_signature(commands: &[Command]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

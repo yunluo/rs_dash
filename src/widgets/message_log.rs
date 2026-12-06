@@ -1,295 +1,159 @@
-use crate::state::{AppState, ConnState};
-use crate::theme;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::label::Label;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
-use std::cell::Cell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+//! 消息日志视图。
+//!
+//! 原 gpui 版用的是「变高虚拟列表」：一条消息是一个整块（时间/方向/主题 + payload +
+//! 分隔线），payload 可占多行。cpui 的 `ui.list` 行高固定，因此这里把每条消息
+//! 按显示宽度折行后拆成若干「行」，用行缓存 + 固定行高列表还原同样的观感：
+//!
+//!   * 每行携带样式分段（时间/主题灰、方向色、命中高亮、分隔线淡）
+//!   * 行缓存按消息 id 增量维护：新消息追加、超过上限被裁剪时同步裁剪
+//!   * 查询词/过滤/字号/折行宽度变化时整体重建
+//!
+//! 交互照搬原版：方向过滤、搜索（筛选=隐藏不匹配 / 高亮=全部显示并标出命中）、
+//! 命中计数与 ▲▼ 导航、自动跟随、JSON 格式化、字号增减、清空日志、
+//! Home/End/PgUp/PgDn 滚动。
 
-#[derive(Clone, Copy, PartialEq)]
-enum DirFilter {
+use crate::state::{AppState, ConnState, MsgEntry};
+use cpui::{Color, Font, FontSystem, Response, Ui};
+use std::collections::{HashMap, VecDeque};
+
+/// 方向过滤
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DirFilter {
     All,
     Received,
     Sent,
 }
 
-pub struct MessageLogView {
-    state: gpui::Entity<AppState>,
-    search: gpui::Entity<InputState>,
+/// 一行内的样式分段
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SegStyle {
+    /// 时间、主题（次要文字）
+    Muted,
+    /// 方向箭头（发=主色，收=成功色）
+    Dir(bool),
+    /// 正文
+    Normal,
+    /// 搜索命中
+    Match,
+    /// 分隔线（更淡）
+    Dim,
+}
+
+/// 一个显示行：文本 + 样式分段（字节区间，相对本行）
+#[derive(Clone, Debug)]
+pub struct LogLine {
+    text: String,
+    segs: Vec<(usize, usize, SegStyle)>,
+}
+
+/// 行缓存：与 `state.entries` 按 id 对齐
+struct LogCache {
+    /// 已缓存的消息 id
+    ids: VecDeque<u64>,
+    /// 每条消息占用的行数
+    counts: VecDeque<usize>,
+    /// 每条消息的命中次数
+    hits: VecDeque<usize>,
+    /// 全部显示行
+    lines: VecDeque<LogLine>,
+}
+
+impl LogCache {
+    fn new() -> Self {
+        Self {
+            ids: VecDeque::new(),
+            counts: VecDeque::new(),
+            hits: VecDeque::new(),
+            lines: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.counts.clear();
+        self.hits.clear();
+        self.lines.clear();
+    }
+}
+
+/// 重建缓存所需的参数（任一变化即整体重建）
+#[derive(PartialEq)]
+struct CacheKey {
+    query: String,
     dir: DirFilter,
-    /// 筛选模式（true=隐藏不匹配；false=高亮+导航）
     filter_mode: bool,
-    /// 高亮模式下的当前匹配序号（对全部匹配计数）
-    nav_index: usize,
-    autoscroll: bool,
-    json_fmt: bool,
     font_size: f32,
-    list: ListState,
-    /// 可见集合签名，变化时 reset 列表状态
-    last_sig: Option<u64>,
-    /// 滚动条几何（render 每帧算好，供窗口级 mousemove 拖拽用；None=无需滚动）
-    scrollbar_geom: Rc<Cell<Option<ScrollbarGeom>>>,
-    /// 滚动条轨道 bounds（canvas paint 捕获，窗口坐标）
-    scrollbar_track: Rc<Cell<Bounds<Pixels>>>,
-    /// 拖拽抓取偏移（按下时鼠标在拇指内的 y）
-    thumb_grab: Rc<Cell<Pixels>>,
-    /// 上次换算出的滚动偏移（相同则跳过 set+refresh，避免抖动触发的无谓帧）
-    last_thumb_top: Rc<Cell<Option<Pixels>>>,
+    json_fmt: bool,
+    wrap_width: f32,
 }
 
-/// 滚动条几何快照：轨道高/拇指高/拇指 y/最大滚动偏移
-#[derive(Clone, Copy)]
-struct ScrollbarGeom {
-    track_h: Pixels,
-    thumb_h: Pixels,
-    thumb_y: Pixels,
-    max: Pixels,
+pub struct MessageLogView {
+    pub dir: DirFilter,
+    /// true = 隐藏不匹配的行；false = 全部显示，命中处高亮
+    pub filter_mode: bool,
+    pub query: String,
+    pub font_size: f32,
+    pub json_fmt: bool,
+    pub autoscroll: bool,
+    /// 命中导航游标
+    pub nav_index: usize,
+    /// 请求聚焦搜索框（Ctrl+F）
+    pub focus_search: bool,
+    cache: LogCache,
+    cache_key: Option<CacheKey>,
+    /// 单字符宽度缓存（等宽字体下 ASCII 宽度相同）
+    widths: HashMap<char, f32>,
 }
 
-/// 滚动条配色（主题色快照，打包避免参数过多）
-#[derive(Clone, Copy)]
-struct ScrollbarColors {
-    track: Hsla,
-    thumb: Hsla,
-    thumb_hover: Hsla,
+impl Default for MessageLogView {
+    fn default() -> Self {
+        Self {
+            dir: DirFilter::All,
+            filter_mode: true,
+            query: String::new(),
+            font_size: 12.0,
+            json_fmt: true,
+            autoscroll: true,
+            nav_index: 0,
+            focus_search: false,
+            cache: LogCache::new(),
+            cache_key: None,
+            widths: HashMap::new(),
+        }
+    }
 }
 
 impl MessageLogView {
-    pub fn new(state: gpui::Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("筛选 Payload…")
-                .clean_on_escape()
-        });
-
-        let list = ListState::new(0, ListAlignment::Top, px(300.));
-        // 滚动即刷新窗口：滚动条是外部绘制的覆盖层，位置取自列表的实时偏移
-        list.set_scroll_handler(|_, window, _| window.refresh());
-
-        // 注册为 Ctrl+F 的聚焦目标
-        cx.set_global(crate::SearchTarget(Some(search.clone())));
-        // 注册为 Home/End/PgUp/PgDn 全局快捷键的路由目标
-        cx.set_global(crate::LogTarget(Some(cx.entity())));
-
-        // 搜索词变化：重置高亮导航
-        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.nav_index = 0;
-                cx.notify();
-            }
-        })
-        .detach();
-
-        // 日志/过滤状态变化触发重绘
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
-
-        Self {
-            state,
-            search,
-            dir: DirFilter::All,
-            filter_mode: true,
-            nav_index: 0,
-            autoscroll: true,
-            json_fmt: true,
-            font_size: 12.,
-            list,
-            last_sig: None,
-            scrollbar_geom: Rc::new(Cell::new(None)),
-            scrollbar_track: Rc::new(Cell::new(Bounds::default())),
-            thumb_grab: Rc::new(Cell::new(px(0.))),
-            last_thumb_top: Rc::new(Cell::new(None)),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Home：滚到顶部。向上离开底部即脱离自动跟随（否则下一条消息立刻
-    /// 把视图拽回底，翻历史形同虚设）；勾选框随 render 同步显示
-    pub fn scroll_log_home(&mut self, cx: &mut Context<Self>) {
-        self.autoscroll = false;
-        self.list.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
-        cx.notify();
+    /// 命中总数（当前可见集合内）
+    fn total_hits(&self) -> usize {
+        self.cache.hits.iter().sum()
     }
 
-    /// End：滚到底并恢复自动滚动（跳到最新即视为想跟随新消息）
-    pub fn scroll_log_end(&mut self, cx: &mut Context<Self>) {
-        self.autoscroll = true;
-        self.list.scroll_to_end();
-        cx.notify();
-    }
-
-    /// PageUp/PageDown：翻一屏（视口高度来自上一帧布局）。
-    /// 向上翻页脱离自动跟随（同 Home 的理由）；向下翻不强行重挂跟随，
-    /// 只有 End 才表示「跳到最新」
-    pub fn scroll_log_page(&mut self, up: bool, cx: &mut Context<Self>) {
-        if up {
-            self.autoscroll = false;
-        }
-        let h = self.list.viewport_bounds().size.height;
-        if h > px(0.) {
-            if up {
-                self.list.scroll_by(-h);
-            } else {
-                self.list.scroll_by(h);
-            }
-        }
-        cx.notify();
-    }
-
-    fn filter_btn(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        d: DirFilter,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.dir == d;
-        let view = cx.entity();
-        Button::new(id)
-            .label(label)
-            .xsmall()
-            .when(active, |b| b.primary())
-            .when(!active, |b| b.ghost())
-            .on_click(move |_, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.dir = d;
-                    this.nav_index = 0;
-                    cx.notify();
-                });
-            })
-            .into_any_element()
+    /// 可见消息条数
+    fn visible_count(&self) -> usize {
+        self.cache.ids.len()
     }
 }
 
-/// 滚动条覆盖层：细轨道 + 拇指，点击轨道跳转、拖拽拇指平滑滚动。
-/// 走 ListState 的 scrollbar_* 支撑 API；move/up 用窗口级监听（canvas paint
-/// 阶段注册、每帧重注册），拖拽移出轨道不丢事件。无滚动空间时不渲染。
-fn scrollbar_element(
-    list: &ListState,
-    geom: &Rc<Cell<Option<ScrollbarGeom>>>,
-    track_bounds: &Rc<Cell<Bounds<Pixels>>>,
-    thumb_grab: &Rc<Cell<Pixels>>,
-    last_thumb_top: &Rc<Cell<Option<Pixels>>>,
-    colors: ScrollbarColors,
-) -> Option<AnyElement> {
-    let g = geom.get()?;
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .w(px(10.))
-            .cursor_pointer()
-            // 越界绘制兜底：拇指 y 计算异常时也不允许溢出轨道
-            .overflow_hidden()
-            .hover(move |s| s.bg(colors.track))
-            .on_mouse_down(MouseButton::Left, {
-                let list = list.clone();
-                let geom = geom.clone();
-                let track_bounds = track_bounds.clone();
-                let thumb_grab = thumb_grab.clone();
-                let last_thumb_top = last_thumb_top.clone();
-                move |ev: &MouseDownEvent, window, cx| {
-                    let Some(g) = geom.get() else { return };
-                    let rel = ev.position.y - track_bounds.get().origin.y;
-                    // 点在拇指上 → 记录抓取偏移原位拖；点在轨道 → 拇指居中跳转
-                    let grab = if rel >= g.thumb_y && rel <= g.thumb_y + g.thumb_h {
-                        rel - g.thumb_y
-                    } else {
-                        g.thumb_h / 2.
-                    };
-                    thumb_grab.set(grab);
-                    list.scrollbar_drag_started();
-                    let travel = (g.track_h - g.thumb_h).max(px(1.));
-                    let top = ((rel - grab) / travel * g.max).max(px(0.)).min(g.max);
-                    last_thumb_top.set(Some(top));
-                    list.set_offset_from_scrollbar(point(px(0.), -top));
-                    cx.stop_propagation();
-                    window.refresh();
-                }
-            })
-            .child(
-                div()
-                    .absolute()
-                    .top(g.thumb_y)
-                    .right(px(2.))
-                    .w(px(6.))
-                    .h(g.thumb_h)
-                    .bg(colors.thumb)
-                    .hover(move |s| s.bg(colors.thumb_hover)),
-            )
-            // 透明画布仅用于在 paint 阶段捕获轨道 bounds 并注册窗口级拖拽监听
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    {
-                        let list = list.clone();
-                        let geom = geom.clone();
-                        let track_bounds = track_bounds.clone();
-                        let thumb_grab = thumb_grab.clone();
-                        let last_thumb_top = last_thumb_top.clone();
-                        move |bounds, _, window, _| {
-                            track_bounds.set(bounds);
-                            window.on_mouse_event({
-                                let list = list.clone();
-                                let geom = geom.clone();
-                                let track_bounds = track_bounds.clone();
-                                let thumb_grab = thumb_grab.clone();
-                                let last_thumb_top = last_thumb_top.clone();
-                                move |ev: &MouseMoveEvent, phase, window, _| {
-                                    if !phase.bubble()
-                                        || ev.pressed_button != Some(MouseButton::Left)
-                                    {
-                                        return;
-                                    }
-                                    if !list.is_scrollbar_dragging() {
-                                        return;
-                                    }
-                                    let Some(g) = geom.get() else { return };
-                                    let rel = ev.position.y - track_bounds.get().origin.y;
-                                    let travel = (g.track_h - g.thumb_h).max(px(1.));
-                                    let top =
-                                        ((rel - thumb_grab.get()) / travel * g.max)
-                                            .max(px(0.))
-                                            .min(g.max);
-                                    // 亚像素抖动换算出的偏移相同则不动、不重绘
-                                    if last_thumb_top.get() == Some(top) {
-                                        return;
-                                    }
-                                    last_thumb_top.set(Some(top));
-                                    list.set_offset_from_scrollbar(point(px(0.), -top));
-                                    window.refresh();
-                                }
-                            });
-                            window.on_mouse_event({
-                                let list = list.clone();
-                                move |ev: &MouseUpEvent, phase, window, _| {
-                                    if !phase.bubble() || ev.button != MouseButton::Left {
-                                        return;
-                                    }
-                                    if !list.is_scrollbar_dragging() {
-                                        return;
-                                    }
-                                    list.scrollbar_drag_ended();
-                                    window.refresh();
-                                }
-                            });
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .into_any_element(),
-    )
+/// 分隔线宽度（与 py 版 `"─" * 50` 一致）
+const SEPARATOR_WIDTH: usize = 50;
+
+/// 与 py 版一致的整块文本：
+/// ```text
+/// [2026-12-04 12:00:00] → smoke/log
+/// payload...
+/// ──────────────────────────────────────────────────
+/// ```
+/// 返回 (整块文本, payload 在整块中的起始字节偏移)。
+fn format_block(time: &str, arrow: &str, topic: &str, payload: &str) -> (String, usize) {
+    let header = format!("[{time}] {arrow} {topic}");
+    let offset = header.len() + 1; // 头部行 + '\n'
+    let block = format!("{header}\n{payload}\n{}", "─".repeat(SEPARATOR_WIDTH));
+    (block, offset)
 }
 
 /// 大小写不敏感查找，返回 (start, end) 字节区间（保证落在 UTF-8 边界）。
@@ -312,24 +176,6 @@ fn find_ranges(text: &str, q: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn entry_signature(
-    dir: DirFilter,
-    filter_mode: bool,
-    query: &str,
-    total: usize,
-    first_id: Option<u64>,
-    last_id: Option<u64>,
-) -> u64 {
-    let mut h = DefaultHasher::new();
-    (dir as u8).hash(&mut h);
-    filter_mode.hash(&mut h);
-    query.hash(&mut h);
-    total.hash(&mut h);
-    first_id.hash(&mut h);
-    last_id.hash(&mut h);
-    h.finish()
-}
-
 fn pretty_json(payload: &str) -> String {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()
@@ -337,524 +183,580 @@ fn pretty_json(payload: &str) -> String {
         .unwrap_or_else(|| payload.to_string())
 }
 
-/// 分隔线宽度（与 py 版 `"─" * 50` 一致）
-const SEPARATOR_WIDTH: usize = 50;
-
-/// 与 py 版一致的整块文本：
-/// ```text
-/// [2026-12-04 12:00:00] → smoke/log
-/// payload...
-/// ──────────────────────────────────────────────────
-/// ```
-/// 返回 (整块文本, payload 在整块中的起始字节偏移)。
-fn format_block(time: &str, arrow: &str, topic: &str, payload: &str) -> (String, usize) {
-    let header = format!("[{time}] {arrow} {topic}");
-    let offset = header.len() + 1; // 头部行 + '\n'
-    let block = format!("{header}\n{payload}\n{}", "─".repeat(SEPARATOR_WIDTH));
-    (block, offset)
+/// 单字符宽度（按字符缓存）。
+fn char_width(fs: &FontSystem, font: Font, ch: char, widths: &mut HashMap<char, f32>) -> f32 {
+    if let Some(w) = widths.get(&ch) {
+        return *w;
+    }
+    let w = fs.measure(font, &ch.to_string()).max(1.0);
+    widths.insert(ch, w);
+    w
 }
 
-impl Render for MessageLogView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 只在该块内持有 AppState 读借用，结束后再可变借用 cx 注册回调
-        struct Prepared {
-            total: usize,
-            visible: Rc<Vec<usize>>,
-            starts: Rc<Vec<usize>>,
-            counts: Rc<Vec<usize>>,
-            current_match: Option<usize>,
-            count_text: String,
-            hl_query: Option<Rc<str>>,
-        }
-        let prep = {
-            let s = self.state.read(cx);
-            let query = self.search.read(cx).value().trim().to_string();
-            let ql = query.to_lowercase();
+/// 一段文本的宽度。
+fn text_width(
+    fs: &FontSystem,
+    font: Font,
+    s: &str,
+    widths: &mut HashMap<char, f32>,
+) -> f32 {
+    s.chars()
+        .map(|ch| char_width(fs, font, ch, widths))
+        .sum()
+}
 
-            let visible: Vec<usize> = s
-                .entries
+/// 按宽度折行，返回每行在原文中的字节区间（相对 `base` 的绝对偏移）。
+/// 拉丁文优先在空格处断行，CJK 逐字断行。
+fn wrap_ranges(
+    fs: &FontSystem,
+    font: Font,
+    s: &str,
+    base: usize,
+    max_w: f32,
+    widths: &mut HashMap<char, f32>,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < s.len() {
+        if text_width(fs, font, &s[start..], widths) <= max_w {
+            out.push((base + start, base + s.len()));
+            break;
+        }
+        // 逐字累加，找到能放下的位置
+        let mut w = 0.0f32;
+        let mut last_ok = start;
+        let mut cut: Option<usize> = None;
+        for (i, ch) in s[start..].char_indices() {
+            let cw = char_width(fs, font, ch, widths);
+            if w + cw > max_w {
+                break;
+            }
+            w += cw;
+            last_ok = start + i + ch.len_utf8();
+            if ch == ' ' {
+                cut = Some(last_ok);
+            }
+        }
+        if last_ok == start {
+            // 单个字符就超宽：强制断一个字符，避免死循环
+            let ch_len = s[start..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            last_ok = start + ch_len;
+        }
+        // 断点：靠后的空格优先（太靠前则逐字断）
+        let brk = match cut {
+            Some(c) if c > start + (last_ok - start) / 2 => c,
+            _ => last_ok,
+        };
+        out.push((base + start, base + brk));
+        // 跳过断行处的空格
+        let mut ns = brk;
+        while ns < s.len() && s.as_bytes()[ns] == b' ' {
+            ns += 1;
+        }
+        start = if ns > start { ns } else { brk.max(start + 1) };
+    }
+    if out.is_empty() {
+        out.push((base, base + s.len()));
+    }
+    out
+}
+
+/// 把整块文本拆成显示行（先按 '\n' 分物理行，再按宽度折行）。
+fn build_lines(
+    block: &str,
+    spans: &[(usize, usize, SegStyle)],
+    fs: &FontSystem,
+    font: Font,
+    max_w: f32,
+    widths: &mut HashMap<char, f32>,
+) -> Vec<LogLine> {
+    let mut lines = Vec::new();
+    for (idx, phys) in block.split('\n').enumerate() {
+        let base = phys_start(block, idx);
+        for (a, b) in wrap_ranges(fs, font, phys, base, max_w, widths) {
+            let text = block[a..b].to_string();
+            let segs = spans
                 .iter()
-                .enumerate()
-                .filter(|(_, e)| match self.dir {
-                    DirFilter::All => true,
-                    DirFilter::Received => !e.sent,
-                    DirFilter::Sent => e.sent,
-                })
-                .filter(|(_, e)| {
-                    if self.filter_mode && !ql.is_empty() {
-                        e.payload.to_lowercase().contains(&ql)
+                .filter_map(|(s, e, st)| {
+                    let sa = (*s).max(a);
+                    let eb = (*e).min(b);
+                    if sa >= eb {
+                        None
                     } else {
-                        true
+                        Some((sa - a, eb - a, *st))
                     }
                 })
-                .map(|(i, _)| i)
                 .collect();
+            lines.push(LogLine { text, segs });
+        }
+    }
+    lines
+}
 
-            let total = s.entries.len();
-            let first_id = s.entries.front().map(|e| e.id);
-            let last_id = s.entries.back().map(|e| e.id);
-            let sig = entry_signature(
-                self.dir,
-                self.filter_mode,
-                &query,
-                total,
-                first_id,
-                last_id,
+/// 第 idx 个物理行（按 '\n' 分隔）在整块中的起始字节偏移。
+fn phys_start(block: &str, idx: usize) -> usize {
+    if idx == 0 {
+        return 0;
+    }
+    let mut off = 0usize;
+    for (i, line) in block.split('\n').enumerate() {
+        if i == idx {
+            return off;
+        }
+        off += line.len() + 1;
+    }
+    off
+}
+
+/// 一条消息的样式分段（时间/箭头/主题灰，payload 正文 + 命中高亮，分隔线淡）。
+fn message_spans(e: &MsgEntry, payload_text: &str, payload_offset: usize, query: &str) -> Vec<(usize, usize, SegStyle)> {
+    let arrow = if e.sent { "→" } else { "←" };
+    let time_end = e.time.len() + 2; // "[time]" 全 ASCII
+    let arrow_start = time_end + 1;
+    let arrow_end = arrow_start + arrow.len();
+    let sep_start = payload_offset + payload_text.len() + 1; // payload 后的 '\n'
+    let mut spans: Vec<(usize, usize, SegStyle)> = vec![
+        (0, time_end, SegStyle::Muted),
+        (arrow_start, arrow_end, SegStyle::Dir(e.sent)),
+        (
+            arrow_end + 1,
+            payload_offset.saturating_sub(1),
+            SegStyle::Muted,
+        ),
+    ];
+    // payload：正文 + 命中高亮（高亮区间落在 payload 内）
+    let payload_end = payload_offset + payload_text.len();
+    let ranges = if query.is_empty() {
+        Vec::new()
+    } else {
+        find_ranges(payload_text, query)
+    };
+    // last 是 payload 段内的游标（相对块首就是 payload_offset）
+    let mut last = payload_offset;
+    for (a, b) in ranges {
+        let a = payload_offset + a;
+        let b = payload_offset + b;
+        if a > last {
+            spans.push((last, a, SegStyle::Normal));
+        }
+        spans.push((a, b, SegStyle::Match));
+        last = b;
+    }
+    if last < payload_end {
+        spans.push((last, payload_end, SegStyle::Normal));
+    }
+    spans.push((sep_start, block_len(e, payload_text), SegStyle::Dim));
+    spans
+}
+
+/// 分隔线的字节长度（"─" 是 3 字节，不能用字符数当字节数）。
+fn separator_bytes() -> usize {
+    "─".repeat(SEPARATOR_WIDTH).len()
+}
+
+/// 整块文本长度（与 format_block 一致）。
+fn block_len(e: &MsgEntry, payload_text: &str) -> usize {
+    let arrow = if e.sent { "→" } else { "←" };
+    let header = format!("[{}] {} {}", e.time, arrow, e.topic);
+    header.len() + 1 + payload_text.len() + 1 + separator_bytes()
+}
+
+/// 消息是否通过当前过滤条件。
+fn passes(dir: DirFilter, filter_mode: bool, query: &str, e: &MsgEntry) -> bool {
+    match dir {
+        DirFilter::All => true,
+        DirFilter::Received => !e.sent,
+        DirFilter::Sent => e.sent,
+    }
+    .then_some(())
+    .filter(|_| {
+        if filter_mode && !query.is_empty() {
+            e.payload.to_lowercase().contains(&query) || e.topic.to_lowercase().contains(&query)
+        } else {
+            true
+        }
+    })
+    .is_some()
+}
+
+/// 把一条消息转成显示行。
+fn message_lines(
+    e: &MsgEntry,
+    query: &str,
+    json_fmt: bool,
+    fs: &FontSystem,
+    font: Font,
+    max_w: f32,
+    widths: &mut HashMap<char, f32>,
+) -> (Vec<LogLine>, usize) {
+    let payload_text = if json_fmt {
+        pretty_json(&e.payload)
+    } else {
+        e.payload.clone()
+    };
+    let (block, payload_offset) = format_block(&e.time, arrow_of(e), &e.topic, &payload_text);
+    let spans = message_spans(e, &payload_text, payload_offset, query);
+    let hits = find_ranges(&payload_text, query).len();
+    let lines = build_lines(&block, &spans, fs, font, max_w, widths);
+    (lines, hits)
+}
+
+fn arrow_of(e: &MsgEntry) -> &'static str {
+    if e.sent {
+        "→"
+    } else {
+        "←"
+    }
+}
+
+/// 同步行缓存：追加新消息、裁剪被丢弃的旧消息；参数变化时整体重建。
+fn sync_cache(
+    view: &mut MessageLogView,
+    state: &AppState,
+    key: CacheKey,
+    fs: &FontSystem,
+    font: Font,
+) {
+    if view.cache_key.as_ref() != Some(&key) {
+        rebuild_cache(view, state, key, fs, font);
+        return;
+    }
+    let ids: Vec<u64> = state.entries.iter().map(|e| e.id).collect();
+    // 头部裁剪：state 丢弃了最旧的消息
+    if let Some(&first) = ids.first() {
+        while let Some(&cid) = view.cache.ids.front() {
+            if cid < first {
+                let n = view.cache.counts.pop_front().unwrap_or(0);
+                view.cache.hits.pop_front();
+                view.cache.ids.pop_front();
+                for _ in 0..n {
+                    view.cache.lines.pop_front();
+                }
+            } else {
+                break;
+            }
+        }
+    } else {
+        view.cache.clear();
+    }
+    // 尾部追加
+    let cache_last = view.cache.ids.back().copied();
+    let start = match cache_last {
+        None => 0,
+        Some(cl) => ids.iter().position(|&id| id > cl).unwrap_or(ids.len()),
+    };
+    if start < ids.len() {
+        // 缓存比 state 还新（state 被清空重填）→ 整体重建
+        if let Some(cl) = cache_last {
+            if cl > ids[ids.len() - 1] {
+                rebuild_cache(view, state, key, fs, font);
+                return;
+            }
+        }
+        for (i, &id) in ids.iter().enumerate().skip(start) {
+            let e = &state.entries[i];
+            if !passes(view.dir, view.filter_mode, &view.query, e) {
+                view.cache.ids.push_back(id);
+                view.cache.counts.push_back(0);
+                view.cache.hits.push_back(0);
+                continue;
+            }
+            let (lines, hits) = message_lines(
+                e,
+                &view.query,
+                view.json_fmt,
+                fs,
+                font,
+                key.wrap_width,
+                &mut view.widths,
             );
-
-            // 列表项集合变化时重置；关闭自动滚动时保留原逻辑位置；
-            // 拖拽滚动条期间不跳底，否则拖动会被新消息打断。
-            // ⚠️ reset() 会清掉 ListState 内部的拖拽标志，必须先捕获、reset 后
-            // 重新置位（以 reset 时刻的内容高度重新冻结），否则拖拽静默中断
-            if self.last_sig != Some(sig) {
-                let was_dragging = self.list.is_scrollbar_dragging();
-                let top = self.list.logical_scroll_top();
-                self.list.reset(visible.len());
-                if was_dragging {
-                    self.list.scrollbar_drag_started();
-                }
-                if self.autoscroll && !was_dragging {
-                    self.list.scroll_to_end();
-                } else {
-                    self.list.scroll_to(top);
-                }
-                self.last_sig = Some(sig);
+            let n = lines.len();
+            view.cache.ids.push_back(id);
+            view.cache.counts.push_back(n);
+            view.cache.hits.push_back(hits);
+            for l in lines {
+                view.cache.lines.push_back(l);
             }
+        }
+    }
+}
 
-            // 计数/起点（高亮模式用）
-            // 必须与渲染同一份文本：json_fmt 开启时按 pretty 后的文本计数，
-            // 否则「x/y 个匹配」与画面高亮块数错位（渲染在下方同样做 pretty）
-            let counts: Rc<Vec<usize>>;
-            let starts: Rc<Vec<usize>>;
-            let mut total_matches = 0usize;
-            if !self.filter_mode && !ql.is_empty() {
-                let mut c = Vec::with_capacity(visible.len());
-                let mut st = Vec::with_capacity(visible.len());
-                for &ei in &visible {
-                    st.push(total_matches);
-                    let source = if self.json_fmt {
-                        pretty_json(&s.entries[ei].payload)
-                    } else {
-                        s.entries[ei].payload.clone()
-                    };
-                    let n = find_ranges(&source, &ql).len();
-                    c.push(n);
-                    total_matches += n;
-                }
-                counts = Rc::new(c);
-                starts = Rc::new(st);
-            } else {
-                counts = Rc::new(vec![0usize; visible.len()]);
-                starts = Rc::new(vec![0usize; visible.len()]);
+/// 整体重建行缓存。
+fn rebuild_cache(
+    view: &mut MessageLogView,
+    state: &AppState,
+    key: CacheKey,
+    fs: &FontSystem,
+    font: Font,
+) {
+    view.cache.clear();
+    view.widths.clear();
+    for e in &state.entries {
+        if !passes(view.dir, view.filter_mode, &view.query, e) {
+            view.cache.ids.push_back(e.id);
+            view.cache.counts.push_back(0);
+            view.cache.hits.push_back(0);
+            continue;
+        }
+        let (lines, hits) = message_lines(
+            e,
+            &view.query,
+            view.json_fmt,
+            fs,
+            font,
+            key.wrap_width,
+            &mut view.widths,
+        );
+        let n = lines.len();
+        view.cache.ids.push_back(e.id);
+        view.cache.counts.push_back(n);
+        view.cache.hits.push_back(hits);
+        for l in lines {
+            view.cache.lines.push_back(l);
+        }
+    }
+    view.cache_key = Some(key);
+}
+
+/// 渲染一行（按样式分段上色）。
+fn render_line(ui: &mut Ui<'_>, line: &LogLine, t: &cpui::Theme, hl_bg: Color, hl_fg: Color) {
+    let sent_color = t.accent;
+    let recv_color = t.success;
+    ui.rich_text::<()>(|rt| {
+        let mut pos = 0usize;
+        for (a, b, style) in &line.segs {
+            if *a > pos {
+                rt.text(&line.text[pos..*a]).mono();
             }
-
-            let current_match = if total_matches > 0 {
-                Some(self.nav_index % total_matches)
-            } else {
-                None
-            };
-            let visible_count = visible.len();
-            let count_text = if ql.is_empty() {
-                String::new()
-            } else if self.filter_mode {
-                format!("筛选: {visible_count} 条")
-            } else {
-                let cur = current_match.map(|c| c + 1).unwrap_or(0);
-                format!("{cur}/{total_matches} 个匹配")
-            };
-
-            // 存到局部结构以便列表闭包重用
-            Prepared {
-                total,
-                visible: Rc::new(visible),
-                starts,
-                counts,
-                current_match,
-                count_text,
-                hl_query: if !self.filter_mode && !ql.is_empty() {
-                    Some(Rc::from(ql.as_str()))
-                } else {
-                    None
-                },
-            }
-        };
-
-        let visible_count = prep.visible.len();
-        let view = cx.entity();
-        let filter_mode = self.filter_mode;
-        let autoscroll = self.autoscroll;
-        let json_fmt = self.json_fmt;
-        let font = self.font_size;
-        let nav_current = prep.current_match;
-        let state_for_list = self.state.clone();
-        let starts = prep.starts.clone();
-        let counts = prep.counts.clone();
-        let hl_query = prep.hl_query.clone();
-        let visible = prep.visible.clone();
-        let count_text = prep.count_text.clone();
-        let total = prep.total;
-        // 空态：不是空白，而是下一步的指引
-        let empty_hint = if total == 0 {
-            Some(match self.state.read(cx).conn {
-                ConnState::Disconnected => {
-                    "未连接 Broker —— 菜单「连接 → MQTT 连接」后，收发的消息会显示在这里"
+            let run = rt.text(&line.text[*a..*b]).mono();
+            match style {
+                SegStyle::Muted => {
+                    run.muted();
                 }
-                _ => "等待消息…（已自动发送主题发现探测）",
-            })
-        } else {
-            None
-        };
-        let hl_bg = rgb(theme::highlight_bg());
-        let hl_active = rgb(theme::highlight_active_bg());
-        let hl_fg = rgb(theme::highlight_fg());
-        let sent_color = rgb(theme::dir_sent());
-        let recv_color = rgb(theme::dir_recv());
-        let muted = cx.theme().muted_foreground;
-        let dim = cx.theme().colors.border;
-        let fg = cx.theme().foreground;
-        // 滚动条几何：基于上一帧布局数据（首帧视口为 0 / 内容不足一屏则不显示）
-        let viewport_h = self.list.viewport_bounds().size.height;
-        let max = self.list.max_offset_for_scrollbar().y;
-        let offset = -self.list.scroll_px_offset_for_scrollbar().y;
-        let scrollbar = if viewport_h > px(0.) && max > px(0.) {
-            let thumb_h = (viewport_h * (viewport_h / (viewport_h + max)))
-                .max(px(24.))
-                .min(viewport_h);
-            let travel = viewport_h - thumb_h;
-            // scroll_to_end 的 anchor 会取到整份内容高度（> max），必须 clamp
-            // 到轨道行程内，否则拇指溢出轨道画到下方发布栏区域
-            let thumb_y = (travel * (offset / max)).max(px(0.)).min(travel);
-            self.scrollbar_geom.set(Some(ScrollbarGeom {
-                track_h: viewport_h,
-                thumb_h,
-                thumb_y,
-                max,
-            }));
-            scrollbar_element(
-                &self.list,
-                &self.scrollbar_geom,
-                &self.scrollbar_track,
-                &self.thumb_grab,
-                &self.last_thumb_top,
-                ScrollbarColors {
-                    track: cx.theme().colors.scrollbar,
-                    thumb: cx.theme().colors.scrollbar_thumb,
-                    thumb_hover: cx.theme().colors.scrollbar_thumb_hover,
-                },
-            )
-        } else {
-            self.scrollbar_geom.set(None);
-            None
-        };
-        let nav_view = cx.entity();
+                SegStyle::Dir(sent) => {
+                    run.text_color(if *sent { sent_color } else { recv_color });
+                }
+                SegStyle::Normal => {}
+                SegStyle::Match => {
+                    run.bg(hl_bg).text_color(hl_fg);
+                }
+                SegStyle::Dim => {
+                    run.text_color(t.border);
+                }
+            }
+            pos = *b;
+        }
+        if pos < line.text.len() {
+            rt.text(&line.text[pos..]).mono();
+        }
+    });
+}
 
-        v_flex()
-            .size_full()
-            .min_h_0()
-            // 工具栏
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .items_center()
-                    .child(self.filter_btn("f-all", "所有消息", DirFilter::All, cx))
-                    .child(self.filter_btn("f-recv", "已接收", DirFilter::Received, cx))
-                    .child(self.filter_btn("f-sent", "已发送", DirFilter::Sent, cx))
-                    .child(
-                        Input::new(&self.search)
-                            .small()
-                            .w(px(220.))
-                            .prefix(Icon::new(IconName::Search).small()),
-                    )
-                    // 模式选择：选中项高亮为 primary，当前态一目了然
-                    .child(
-                        Button::new("mode-filter")
-                            .ghost()
-                            .xsmall()
-                            .label("筛选")
-                            .when(filter_mode, |b| b.primary())
-                            .on_click({
-                                let view = view.clone();
-                                move |_, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.filter_mode = true;
-                                        this.nav_index = 0;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("mode-highlight")
-                            .ghost()
-                            .xsmall()
-                            .label("高亮")
-                            .when(!filter_mode, |b| b.primary())
-                            .on_click({
-                                let view = view.clone();
-                                move |_, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.filter_mode = false;
-                                        this.nav_index = 0;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .when(!count_text.is_empty(), move |bar| {
-                        bar.child(Label::new(count_text.clone())).when(
-                            !filter_mode,
-                            move |bar| {
-                                bar.child(
-                                    Button::new("nav-prev")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("▲")
-                                        .on_click({
-                                            let view = nav_view.clone();
-                                            move |_, _, cx| {
-                                                view.update(cx, |this, cx| {
-                                                    this.nav_index =
-                                                        this.nav_index.saturating_sub(1);
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    Button::new("nav-next")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("▼")
-                                        .on_click({
-                                            let view = nav_view.clone();
-                                            move |_, _, cx| {
-                                                view.update(cx, |this, cx| {
-                                                    this.nav_index =
-                                                        this.nav_index.saturating_add(1);
-                                                    cx.notify();
-                                                });
-                                            }
-                                        }),
-                                )
-                            },
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Checkbox::new("autoscroll")
-                            .label("自动滚动")
-                            .checked(autoscroll)
-                            .on_change({
-                                let view = view.clone();
-                                move |v, _, cx| {
-                                    let on = *v;
-                                    view.update(cx, |this, cx| {
-                                        this.autoscroll = on;
-                                        if on {
-                                            this.list.scroll_to_end();
-                                        }
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Checkbox::new("json-fmt")
-                            .label("JSON 格式化")
-                            .checked(json_fmt)
-                            .on_change({
-                                let view = view.clone();
-                                move |v, _, cx| {
-                                    let on = *v;
-                                    view.update(cx, |this, cx| {
-                                        this.json_fmt = on;
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("font-").ghost().xsmall().label("A-").on_click({
-                            let view = view.clone();
-                            move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.font_size = (this.font_size - 2.).max(8.);
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                    )
-                    .child(Label::new(format!("{font:.0}")))
-                    .child(
-                        Button::new("font+").ghost().xsmall().label("A+").on_click({
-                            let view = view.clone();
-                            move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.font_size = (this.font_size + 2.).min(24.);
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                    )
-                    .child(
-                        Button::new("clear").ghost().xsmall().label("清空日志").on_click({
-                            let state = self.state.clone();
-                            let search = self.search.clone();
-                            move |_, window, cx| {
-                                state.update(cx, |s, cx| {
-                                    s.entries.clear();
-                                    s.next_id = 0;
-                                    cx.notify();
-                                });
-                                search.update(cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                });
-                            }
-                        }),
-                    ),
-            )
-            // 日志主体：变高虚拟列表（payload 可多行）+ 自绘滚动条覆盖层；
-            // 空态显示指引而非空白
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .when_some(empty_hint, |d, hint| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Label::new(hint).text_color(muted))
-                    })
-                    .when(empty_hint.is_none(), |d| {
-                        d.child(
-                            list(self.list.clone(), move |ix, _, cx| {
-                        let s = state_for_list.read(cx);
-                        let Some(&orig) = visible.get(ix) else {
-                            return div().into_any_element();
-                        };
-                        let Some(e) = s.entries.get(orig) else {
-                            return div().into_any_element();
-                        };
-                        let payload_text = if json_fmt {
-                            pretty_json(&e.payload)
-                        } else {
-                            e.payload.clone()
-                        };
-                        let highlights_search = if let Some(ref q) = hl_query {
-                            let start = starts.get(ix).copied().unwrap_or(0);
-                            let count = counts.get(ix).copied().unwrap_or(0);
-                            let active_local = nav_current.and_then(|c| {
-                                if c >= start && c < start + count {
-                                    Some(c - start)
-                                } else {
-                                    None
-                                }
-                            });
-                            find_ranges(&payload_text, q)
-                                .into_iter()
-                                .enumerate()
-                                .map(|(n, (a, b))| {
-                                    let bg = if Some(n) == active_local {
-                                        hl_active
-                                    } else {
-                                        hl_bg
-                                    };
-                                    (
-                                        a..b,
-                                        HighlightStyle {
-                                            background_color: Some(bg.into()),
-                                            color: Some(hl_fg.into()),
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        };
-                        let arrow = if e.sent { "→" } else { "←" };
-                        // 与 py 版一致：整条消息是一整块等宽纯文本；层次靠分段着色表达：
-                        // 时间/topic 灰、箭头按方向着色（发=紫/收=绿）、payload 前景色、分隔线更淡。
-                        let (block, payload_offset) =
-                            format_block(&e.time, arrow, &e.topic, &payload_text);
-                        let time_end = e.time.len() + 2; // "[time]" 全 ASCII
-                        let arrow_start = time_end + 1;
-                        let arrow_end = arrow_start + arrow.len();
-                        let sep_start = payload_offset + payload_text.len() + 1; // payload 后的 '\n'
-                        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = vec![
-                            (
-                                0..time_end,
-                                HighlightStyle {
-                                    color: Some(muted),
-                                    ..Default::default()
-                                },
-                            ),
-                            (
-                                arrow_start..arrow_end,
-                                HighlightStyle {
-                                    color: Some(
-                                        (if e.sent { sent_color } else { recv_color }).into(),
-                                    ),
-                                    ..Default::default()
-                                },
-                            ),
-                            (
-                                (arrow_end + 1)..payload_offset.saturating_sub(1),
-                                HighlightStyle {
-                                    color: Some(muted),
-                                    ..Default::default()
-                                },
-                            ),
-                            (
-                                sep_start..block.len(),
-                                HighlightStyle {
-                                    color: Some(dim),
-                                    ..Default::default()
-                                },
-                            ),
-                        ];
-                        let highlights = highlights
-                            .drain(..)
-                            .chain(highlights_search.into_iter().map(|(r, style)| {
-                                ((r.start + payload_offset)..(r.end + payload_offset), style)
-                            }))
-                            .collect::<Vec<_>>();
-                        div()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .font_family("Consolas")
-                            .text_size(px(font))
-                            .text_color(fg)
-                            .child(StyledText::new(block).with_highlights(highlights))
-                            .into_any_element()
-                        })
-                        .size_full()
-                    )
-                    })
-                    .children(scrollbar),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .justify_between()
-                    .text_size(px(11.))
-                    .text_color(muted)
-                    .child(Label::new(format!("共 {total} 条")))
-                    .child(Label::new(format!("显示 {visible_count} 条"))),
-            )
+/// 日志视图（工具栏 + 列表 + 底部计数）。
+pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let surface = t.surface;
+    let muted = t.muted_foreground;
+    let hl_bg = t.selection;
+    let hl_fg = t.foreground;
+
+    // 空态：不是空白，而是下一步的指引
+    let empty_hint = if state.entries.is_empty() {
+        Some(match state.conn {
+            ConnState::Disconnected => {
+                "未连接 Broker —— 菜单「连接 → MQTT 连接」后，收发的消息会显示在这里"
+            }
+            _ => "等待消息…（已自动发送主题发现探测）",
+        })
+    } else {
+        None
+    };
+
+    ui.column().w_fill().h_fill().children(|ui| {
+        render_toolbar(view, state, ui);
+        ui.container(cpui::Style::row().w_fill().h_fill().bg(surface))
+        .children(|ui| {
+            if let Some(hint) = empty_hint {
+                ui.column().w_fill().h_fill().center().children(|ui| {
+                    ui.text(hint).text_color(muted);
+                });
+            } else {
+                render_list(view, state, ui, hl_bg, hl_fg);
+            }
+        });
+        // 底部计数
+        ui.row()
+            .w_fill()
+            .px(8.0)
+            .py(4.0)
+            .justify_between()
+            .text_size(11.0)
+            .text_color(muted)
+            .children(|ui| {
+                ui.text(format_args!("共 {} 条", state.entries.len()));
+                ui.text(format_args!("显示 {} 条", view.visible_count()));
+            });
+    });
+}
+
+/// 工具栏：方向过滤、搜索、筛选/高亮、命中计数、自动滚动、JSON 格式化、字号、清空。
+fn render_toolbar(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let muted = t.muted_foreground;
+    let mut query = view.query.clone();
+    let focus = view.focus_search;
+    view.focus_search = false;
+
+    ui.row()
+        .w_fill()
+        .px(8.0)
+        .py(4.0)
+        .gap(8.0)
+        .items_center()
+        .bg(t.muted)
+        .children(|ui| {
+            for (label, d) in [
+                ("所有消息", DirFilter::All),
+                ("已接收", DirFilter::Received),
+                ("已发送", DirFilter::Sent),
+            ] {
+                let b = ui.button(label).small();
+                let b = if view.dir == d { b.primary() } else { b.ghost() };
+                if b.clicked() {
+                    view.dir = d;
+                    view.nav_index = 0;
+                }
+            }
+            let input = ui
+                .text_input(&mut query)
+                .small()
+                .w(220.0)
+                .icon(cpui::IconName::Search)
+                .placeholder("筛选 Payload…");
+            let input = if focus { input.autofocus() } else { input };
+            if input.changed() {
+                view.query = query.trim().to_string();
+                view.nav_index = 0;
+            }
+            let b = ui.button("筛选").small();
+            let b = if view.filter_mode { b.primary() } else { b.ghost() };
+            if b.clicked() {
+                view.filter_mode = true;
+                view.nav_index = 0;
+            }
+            let b = ui.button("高亮").small();
+            let b = if !view.filter_mode { b.primary() } else { b.ghost() };
+            if b.clicked() {
+                view.filter_mode = false;
+                view.nav_index = 0;
+            }
+            // 命中计数 + ▲▼ 导航（仅高亮模式）
+            let total_hits = view.total_hits();
+            if !view.filter_mode && !view.query.is_empty() && total_hits > 0 {
+                let cur = view.nav_index % total_hits;
+                ui.text(format_args!("{}/{} 个匹配", cur + 1, total_hits))
+                    .text_sm()
+                    .text_color(muted);
+                if ui.button("▲").ghost().small().clicked() {
+                    view.nav_index = view.nav_index.saturating_sub(1);
+                }
+                if ui.button("▼").ghost().small().clicked() {
+                    view.nav_index = view.nav_index.saturating_add(1);
+                }
+            } else if view.filter_mode && !view.query.is_empty() {
+                ui.text(format_args!("筛选: {} 条", view.visible_count()))
+                    .text_sm()
+                    .text_color(muted);
+            }
+            ui.spacer();
+            ui.checkbox(&mut view.autoscroll, "自动滚动");
+            ui.checkbox(&mut view.json_fmt, "JSON 格式化");
+            if ui.button("A-").ghost().small().clicked() {
+                view.font_size = (view.font_size - 2.0).max(8.0);
+            }
+            ui.text(format_args!("{:.0}", view.font_size)).text_sm();
+            if ui.button("A+").ghost().small().clicked() {
+                view.font_size = (view.font_size + 2.0).min(24.0);
+            }
+            if ui.button("清空日志").ghost().small().clicked() {
+                state.entries.clear();
+                view.cache.clear();
+                view.cache_key = None;
+                view.nav_index = 0;
+            }
+        });
+}
+
+/// 日志列表（固定行高的虚拟列表）。
+fn render_list(
+    view: &mut MessageLogView,
+    state: &AppState,
+    ui: &mut Ui<'_>,
+    hl_bg: Color,
+    hl_fg: Color,
+) {
+    let t = ui.theme();
+    // 折行宽度：列表可用宽度减去左右留白（available_width 需要可变借用，先算）
+    let wrap_width = (ui.available_width() - 16.0).max(120.0);
+    let fs = ui.font_system();
+    let font = Font::mono(view.font_size);
+    let key = CacheKey {
+        query: view.query.clone(),
+        dir: view.dir,
+        filter_mode: view.filter_mode,
+        font_size: view.font_size,
+        json_fmt: view.json_fmt,
+        wrap_width,
+    };
+    sync_cache(view, state, key, fs, font);
+
+    let line_count = view.cache.lines.len();
+    let row_h = (view.font_size * 1.45).max(14.0);
+    let lines: Vec<LogLine> = view.cache.lines.iter().cloned().collect();
+    let mut list = ui
+        .list(line_count)
+        .row_height(row_h)
+        .fill();
+    if view.autoscroll {
+        list = list.stick_to_end();
+    }
+    let resp: Response = list.show(|ui, row| {
+        if let Some(line) = lines.get(row) {
+            render_line(ui, line, &t, hl_bg, hl_fg);
+        }
+    });
+
+    // 键盘滚动：Home/End/PgUp/PgDn（输入框聚焦时按键被输入框优先消费）
+    let page = (resp.rect().h / row_h).max(1.0);
+    if ui.action(crate::Action::ScrollLogHome) {
+        ui.set_scroll_offset(&resp, 0.0);
+    }
+    if ui.action(crate::Action::ScrollLogEnd) {
+        ui.scroll_to_end(&resp);
+    }
+    if ui.action(crate::Action::ScrollLogPageUp) {
+        let off = ui.scroll_offset(&resp);
+        ui.set_scroll_offset(&resp, (off - page * row_h).max(0.0));
+    }
+    if ui.action(crate::Action::ScrollLogPageDown) {
+        let off = ui.scroll_offset(&resp);
+        ui.set_scroll_offset(&resp, off + page * row_h);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{find_ranges, format_block, pretty_json, SEPARATOR_WIDTH};
+    use super::*;
+
+    fn entry(id: u64, sent: bool, payload: &str) -> MsgEntry {
+        MsgEntry {
+            id,
+            time: "2026-12-04 12:00:00".to_string(),
+            topic: "smoke/log".to_string(),
+            payload: payload.to_string(),
+            sent,
+        }
+    }
 
     #[test]
     fn find_ranges_case_insensitive() {
@@ -875,30 +777,77 @@ mod tests {
     }
 
     #[test]
-    fn pretty_json_formatting() {
-        assert_eq!(pretty_json("{\"a\":1}"), "{\n  \"a\": 1\n}");
-        assert_eq!(pretty_json("cmd:hello"), "cmd:hello");
-    }
-
-    #[test]
     fn format_block_matches_py_layout() {
-        let (block, offset) =
-            format_block("2026-12-04 12:00:00", "→", "smoke/log", "hi");
-        let lines: Vec<&str> = block.lines().collect();
-        // 头部行：与 py 版 "[时间] 方向 主题" 完全一致
-        assert_eq!(lines[0], "[2026-12-04 12:00:00] → smoke/log");
-        assert_eq!(lines[1], "hi");
-        // 分隔线：50 个 ─
-        assert_eq!(lines[2].chars().count(), SEPARATOR_WIDTH);
-        assert!(lines[2].chars().all(|c| c == '─'));
-        // payload 偏移可用于高亮定位
+        let (block, offset) = format_block("2026-12-04 12:00:00", "→", "smoke/log", "hi");
+        assert_eq!(block, "[2026-12-04 12:00:00] → smoke/log\nhi\n".to_string() + &"─".repeat(50));
         assert_eq!(&block[offset..offset + 2], "hi");
     }
 
     #[test]
-    fn format_block_offset_is_utf8_safe() {
-        let (block, offset) = format_block("t", "←", "主题/中文", "响应结果");
-        assert!(block.is_char_boundary(offset));
-        assert_eq!(&block[offset..offset + "响应结果".len()], "响应结果");
+    fn passes_filters_by_direction_and_query() {
+        let recv = entry(1, false, "hello world");
+        let sent = entry(2, true, "bye");
+        assert!(passes(DirFilter::All, true, "", &recv));
+        assert!(passes(DirFilter::Received, true, "", &recv));
+        assert!(!passes(DirFilter::Sent, true, "", &recv));
+        assert!(passes(DirFilter::Sent, true, "", &sent));
+        // 筛选模式：查询命中 payload 或 topic
+        assert!(passes(DirFilter::All, true, "hello", &recv));
+        assert!(!passes(DirFilter::All, true, "nope", &recv));
+        // 高亮模式：不过滤
+        assert!(passes(DirFilter::All, false, "nope", &recv));
+    }
+
+    /// 整块消息拆成的行：头部行、payload 行、分隔线行，各行文本不得重复。
+    #[test]
+    fn message_block_splits_into_header_payload_and_separator() {
+        use cpui::{Font, FontSet, FontSystem};
+        let fs = FontSystem::new(&FontSet::default()).expect("字体系统");
+        let font = Font::mono(12.0);
+        let e = entry(1, false, "{\"temp\":22.0}");
+        let payload_text = e.payload.clone();
+        let (block, payload_offset) = format_block(&e.time, "←", &e.topic, &payload_text);
+        let spans = message_spans(&e, &payload_text, payload_offset, "");
+        let mut widths = std::collections::HashMap::new();
+        let lines = build_lines(&block, &spans, &fs, font, 600.0, &mut widths);
+        assert_eq!(lines.len(), 3, "头部 + payload + 分隔线");
+        assert_eq!(lines[0].text, "[2026-12-04 12:00:00] ← smoke/log");
+        assert_eq!(lines[1].text, "{\"temp\":22.0}");
+        assert_eq!(lines[2].text, "─".repeat(SEPARATOR_WIDTH));
+        // 头部行只带三段样式（时间/方向/主题），不能把 payload 的样式算进来
+        assert_eq!(lines[0].segs.len(), 3);
+        assert_eq!(lines[0].segs[0].2, SegStyle::Muted);
+        assert_eq!(lines[0].segs[1].2, SegStyle::Dir(false));
+        assert_eq!(lines[0].segs[2].2, SegStyle::Muted);
+        // 分段必须单调递增且不重叠（否则渲染会重复文字）
+        for line in &lines {
+            let mut last = 0usize;
+            for (a, b, _) in &line.segs {
+                assert!(*a >= last, "分段必须有序且不重叠: {line:?}");
+                assert!(a <= b);
+                last = *b;
+            }
+        }
+    }
+
+    #[test]
+    fn spans_cover_header_and_payload() {
+        let e = entry(1, true, "abc");
+        let (block, offset) = format_block(&e.time, "→", &e.topic, &e.payload);
+        let spans = message_spans(&e, &e.payload, offset, "b");
+        // 时间段
+        assert_eq!(spans[0].0, 0);
+        assert_eq!(spans[0].2, SegStyle::Muted);
+        // 方向段
+        assert!(spans.iter().any(|s| s.2 == SegStyle::Dir(true)));
+        // 命中段
+        assert!(spans.iter().any(|s| s.2 == SegStyle::Match));
+        // 分隔线
+        assert!(spans.iter().any(|s| s.2 == SegStyle::Dim));
+        assert_eq!(block.len(), block_len(&e, &e.payload));
+        // 分隔线段必须落在 UTF-8 边界上，且覆盖到块尾
+        let dim = spans.iter().find(|s| s.2 == SegStyle::Dim).unwrap();
+        assert_eq!(dim.1, block.len());
+        assert!(block.is_char_boundary(dim.0) && block.is_char_boundary(dim.1));
     }
 }

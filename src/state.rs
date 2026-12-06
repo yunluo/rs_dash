@@ -266,6 +266,7 @@ impl AppState {
     }
 
     /// 取走草稿（一次性；publish_bar 是唯一消费者，需在 state.update 内调用）
+    #[allow(dead_code)]
     pub fn take_draft(&mut self) -> Option<DraftFill> {
         self.draft.take()
     }

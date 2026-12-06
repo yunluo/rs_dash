@@ -1,18 +1,14 @@
 //! 内置主题：9 套（4 暗 + 5 亮），色值参考 Winc 编辑器（github.com/DEEIX-AI/Winc
 //! 的 theme/palettes.rs），外加沿用至今的德拉库拉。
 //!
-//! 切换走 `Theme::change`（加载该模式注册的框架主题：radius/字体）+
-//! `Theme::update`（覆盖颜色并同步 tokens/Base、刷新全部窗口）——
-//! `update` 是唯一不会漂移的写入路径；直接改 `global_mut` 会让
-//! colors / tokens / Base 三份拷贝不一致。
-//!
-//! 全部主题 Windows 10 风格方角：三个圆角字段归零（radius 归零会连带
-//! radius_tokens()/radius_full() 等派生档位一起变方）。
+//! 切换走 `Ui::set_themes` + `Ui::set_appearance`：把该调色板同时写进浅色/深色
+//! 两个槽位（我们的调色板自带明暗信息，不需要跟随系统切换），再按调色板的
+//! `dark` 标记切外观。全部主题 Windows 10 风格方角：圆角字段归零。
 
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::*;
+use cpui::{Appearance, Color, Theme, Ui};
 
-/// 一套主题的调色板。少量 token 即可派生整套 `ThemeColor`。
+/// 一套主题的调色板。少量 token 即可派生整套 `Theme`。
+#[allow(dead_code)]
 pub struct Palette {
     pub name: &'static str,
     pub dark: bool,
@@ -104,242 +100,138 @@ fn by_name(name: &str) -> Option<&'static Palette> {
     THEMES.iter().find(|t| t.name == name)
 }
 
-/// `#RRGGBB` → `Hsla`
-fn hex(v: u32) -> Hsla {
-    rgb(v).into()
+/// 亮度：0 = 黑，255 = 白。用于决定强调色上的文字取黑还是白。
+fn luminance(v: u32) -> f32 {
+    let r = ((v >> 16) & 0xFF) as f32;
+    let g = ((v >> 8) & 0xFF) as f32;
+    let b = (v & 0xFF) as f32;
+    (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
 }
 
-/// 按名字应用主题（不存在则用默认）并记录为当前主题。返回实际应用的名字。
-pub fn apply_named(name: &str, cx: &mut App) -> &'static str {
-    let def = by_name(name).unwrap_or_else(|| by_name(DEFAULT_THEME).expect("默认主题存在"));
-    apply_palette(def, cx);
-    set_current(def.name);
-    def.name
+/// 强调色之上的文字色：底色亮则用黑，底色暗则用白。
+fn on_color(v: u32) -> Color {
+    if luminance(v) > 0.55 {
+        Color::hex(0x000000)
+    } else {
+        Color::hex(0xFFFFFF)
+    }
 }
 
-fn apply_palette(def: &Palette, cx: &mut App) {
-    // 先切模式：加载该模式注册的主题（radius/字体框架），
-    // 颜色放第二次 update 里改，避免被加载覆盖。
-    let mode = if def.dark { ThemeMode::Dark } else { ThemeMode::Light };
-    Theme::change(mode, None, cx);
+impl Palette {
+    /// 派生成 cpui 的 `Theme`。
+    ///
+    /// 颜色按用途映射：窗框→background、主体→surface、输入框→muted、
+    /// 边框→border、主色→accent、选中底→selection，语义色取调色板里的
+    /// red/green/yellow。尺寸沿用 cpui 默认，仅把圆角归零（Windows 10 方角）。
+    pub fn to_theme(&self) -> Theme {
+        let mut t = if self.dark { Theme::dark() } else { Theme::light() };
+        let hex = |v: u32| Color::hex(v);
+        let frame = hex(self.frame);
+        let card = hex(self.card);
+        let popup = hex(self.popup);
+        let input = hex(self.input);
+        let border = hex(self.border);
+        let text = hex(self.text);
+        let accent = hex(self.accent);
 
-    Theme::update(cx, |theme| {
-        // 主题级字体：对话框、下拉菜单、tooltip 挂在根节点之外，
-        // 只有主题级字体才会被它们继承。
-        theme.font_family = "Microsoft YaHei".into();
+        t.background = frame;
+        t.foreground = text;
+        t.surface = card;
+        t.muted = input;
+        t.muted_foreground = hex(self.muted_fg);
+        t.border = border;
+        t.border_strong = border.mix(text, 0.25);
+        t.accent = accent;
+        t.accent_hover = accent.mix(popup, 0.18);
+        t.accent_active = hex(self.accent_fill);
+        t.accent_foreground = on_color(self.accent);
+        t.secondary = input;
+        t.secondary_foreground = text;
+        t.danger = hex(self.red);
+        t.danger_hover = hex(self.red).mix(popup, 0.18);
+        t.danger_active = hex(self.red).mix(text, 0.18);
+        t.danger_foreground = on_color(self.red);
+        t.success = hex(self.green);
+        t.success_foreground = on_color(self.green);
+        t.warning = hex(self.yellow);
+        t.warning_foreground = on_color(self.yellow);
+        t.ring = accent;
+        t.shadow = Color::hex(0x000000).alpha(0.35);
+        t.scrim = Color::hex(0x000000).alpha(0.45);
+        t.tooltip = popup;
+        t.tooltip_foreground = text;
+        t.selection = hex(self.selection);
 
-        // Windows 10 风格方角：三个圆角字段全部归零（radius 归零连带全部派生档位变方）
-        theme.radius = px(0.);
-        theme.radius_lg = px(0.);
-        theme.window_radius = px(0.);
+        // Windows 10 风格方角：三个圆角字段归零。
+        t.radius_sm = 0.0;
+        t.radius = 0.0;
+        t.radius_lg = 0.0;
+        // 关闭主题渐变：cpui 的主题切换默认是 0.24s 的颜色渐变，而应用空闲时
+        // 不再出帧，渐变会停在半途（背景没换、强调色换了）。原 gpui 版是瞬时切换。
+        t.motion = 0.0;
+        t
+    }
 
-        let c = &mut theme.colors;
-        let (frame, card, popup, input, border) =
-            (hex(def.frame), hex(def.card), hex(def.popup), hex(def.input), hex(def.border));
-        let (text, muted_fg) = (hex(def.text), hex(def.muted_fg));
-        let (accent, accent_fill, selection) =
-            (hex(def.accent), hex(def.accent_fill), hex(def.selection));
-        let (red, green, yellow, cyan, magenta, orange) = (
-            hex(def.red), hex(def.green), hex(def.yellow),
-            hex(def.cyan), hex(def.magenta), hex(def.orange),
-        );
+    /// 该调色板对应的外观（暗/亮）。
+    pub fn appearance(&self) -> Appearance {
+        if self.dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        }
+    }
+}
 
-        // —— 基础 ——
-        c.background = card;
-        c.foreground = text;
-        c.border = border;
-        c.window_border = border;
-        c.muted = input;
-        c.muted_foreground = muted_fg;
-        c.accent = selection;
-        c.accent_foreground = text;
-        c.selection = selection;
-        c.ring = accent;
-        c.caret = text;
-        c.input = input;
-        c.popover = popup;
-        c.popover_foreground = text;
-        c.title_bar = frame;
-        c.title_bar_border = border;
-        c.status_bar = frame;
-        c.status_bar_border = border;
-        c.accordion = card;
-        c.group_box = frame;
-        c.group_box_foreground = text;
-        c.skeleton = input;
-        c.description_list_label = input;
-        c.description_list_label_foreground = text;
-        c.drag_border = accent;
-        c.drop_target = selection;
-
-        // —— 主色（accent）——
-        c.primary = accent;
-        c.primary_hover = accent_fill;
-        c.primary_active = accent_fill;
-        // 主色按钮文字：亮色主题蓝底白字，暗色主题同理
-        c.primary_foreground = hex(0xFFFFFF);
-
-        // —— 次色（弹层灰）——
-        c.secondary = popup;
-        c.secondary_hover = border;
-        c.secondary_active = input;
-        c.secondary_foreground = text;
-
-        // —— 语义色 ——
-        c.danger = red;
-        c.danger_hover = red;
-        c.danger_active = red;
-        c.danger_foreground = hex(0xFFFFFF);
-        c.success = green;
-        c.success_hover = green;
-        c.success_active = green;
-        c.success_foreground = hex(0xFFFFFF);
-        c.warning = orange;
-        c.warning_hover = orange;
-        c.warning_active = orange;
-        c.warning_foreground = hex(0xFFFFFF);
-        c.info = cyan;
-        c.info_hover = cyan;
-        c.info_active = cyan;
-        c.info_foreground = hex(0xFFFFFF);
-        c.link = cyan;
-        c.link_hover = cyan;
-        c.link_active = cyan;
-
-        // —— 按钮 ——
-        c.button = popup;
-        c.button_hover = border;
-        c.button_active = input;
-        c.button_foreground = text;
-        c.button_primary = accent;
-        c.button_primary_hover = accent_fill;
-        c.button_primary_active = accent_fill;
-        c.button_primary_foreground = hex(0xFFFFFF);
-        c.button_secondary = popup;
-        c.button_secondary_hover = border;
-        c.button_secondary_active = input;
-        c.button_secondary_foreground = text;
-        c.button_danger = red;
-        c.button_danger_hover = red;
-        c.button_danger_active = red;
-        c.button_danger_foreground = hex(0xFFFFFF);
-        c.button_success = green;
-        c.button_success_hover = green;
-        c.button_success_active = green;
-        c.button_success_foreground = hex(0xFFFFFF);
-        c.button_warning = orange;
-        c.button_warning_hover = orange;
-        c.button_warning_active = orange;
-        c.button_warning_foreground = hex(0xFFFFFF);
-        c.button_info = cyan;
-        c.button_info_hover = cyan;
-        c.button_info_active = cyan;
-        c.button_info_foreground = hex(0xFFFFFF);
-
-        // —— 列表 / 表格 ——
-        c.list = card;
-        c.list_even = frame;
-        c.list_head = input;
-        c.list_hover = selection;
-        c.list_active = selection;
-        c.list_active_border = accent;
-        c.list_highlight_foreground = text;
-        c.table = card;
-        c.table_even = frame;
-        c.table_head = input;
-        c.table_head_foreground = text;
-        c.table_foot = input;
-        c.table_foot_foreground = text;
-        c.table_hover = selection;
-        c.table_active = selection;
-        c.table_active_border = accent;
-        c.table_row_border = border;
-
-        // —— 侧边栏 ——
-        c.sidebar = frame;
-        c.sidebar_foreground = text;
-        c.sidebar_border = border;
-        c.sidebar_accent = selection;
-        c.sidebar_accent_foreground = text;
-        c.sidebar_primary = accent;
-        c.sidebar_primary_foreground = hex(0xFFFFFF);
-
-        // —— 标签页 / 开关 / 滑块 / 进度 ——
-        c.tab = card;
-        c.tab_foreground = text;
-        c.tab_active = input;
-        c.tab_active_foreground = text;
-        c.tab_bar = frame;
-        c.tab_bar_segmented = input;
-        c.switch = border;
-        c.switch_thumb = text;
-        c.slider_bar = border;
-        c.slider_thumb = accent;
-        c.progress_bar = accent;
-
-        // —— 滚动条 ——
-        c.scrollbar = card;
-        c.scrollbar_thumb = border;
-        c.scrollbar_thumb_hover = muted_fg;
-
-        // —— 图表与调色板 ——
-        c.chart_bullish = green;
-        c.chart_bearish = red;
-        c.chart_grid = border;
-        c.red = red;
-        c.red_light = red;
-        c.green = green;
-        c.green_light = green;
-        c.blue = cyan;
-        c.blue_light = cyan;
-        c.yellow = yellow;
-        c.yellow_light = yellow;
-        c.magenta = magenta;
-        c.magenta_light = magenta;
-        c.cyan = cyan;
-        c.cyan_light = cyan;
+/// 按名字取主题（不存在则用默认）。供启动时设置 `Options` 使用。
+pub fn theme_by_name(name: &str) -> (&'static Palette, Theme) {
+    let p = by_name(name).unwrap_or_else(|| {
+        by_name(DEFAULT_THEME).expect("默认主题存在")
     });
+    (p, p.to_theme())
 }
 
-// —— 搜索高亮/日志方向色（组件引用的派生色，随主题走）——
-
-/// 搜索高亮背景（当前主题的黄色）
-pub fn highlight_bg() -> u32 {
-    by_name(current()).map(|t| t.yellow).unwrap_or(0xF1FA8C)
+/// 应用主题：把调色板写进浅色/深色两个槽位，再切外观。
+/// 返回实际应用的主题名。
+pub fn apply_named(name: &str, ui: &mut Ui<'_>) -> &'static str {
+    let p = by_name(name).unwrap_or_else(|| {
+        by_name(DEFAULT_THEME).expect("默认主题存在")
+    });
+    let t = p.to_theme();
+    ui.set_themes(t, t);
+    ui.set_appearance(p.appearance());
+    p.name
 }
 
-/// 当前匹配高亮背景（主题橙）
-pub fn highlight_active_bg() -> u32 {
-    by_name(current()).map(|t| t.orange).unwrap_or(0xFFB86C)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// 高亮背景上的文字色（用主题底色保证对比）
-pub fn highlight_fg() -> u32 {
-    by_name(current()).map(|t| t.card).unwrap_or(0x282A36)
-}
+    #[test]
+    fn theme_names_are_unique_and_include_default() {
+        let names = theme_names();
+        assert!(names.contains(&DEFAULT_THEME));
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len());
+    }
 
-/// 日志「发送」方向色（主题紫/主色）
-pub fn dir_sent() -> u32 {
-    by_name(current()).map(|t| t.accent).unwrap_or(0xBD93F9)
-}
+    #[test]
+    fn palette_maps_to_theme_colors() {
+        let p = by_name(DEFAULT_THEME).expect("默认主题");
+        let t = p.to_theme();
+        assert_eq!(t.background, Color::hex(p.frame));
+        assert_eq!(t.foreground, Color::hex(p.text));
+        assert_eq!(t.accent, Color::hex(p.accent));
+        assert_eq!(t.selection, Color::hex(p.selection));
+        // 方角
+        assert_eq!(t.radius, 0.0);
+        assert_eq!(t.radius_lg, 0.0);
+    }
 
-/// 日志「接收」方向色（主题绿）
-pub fn dir_recv() -> u32 {
-    by_name(current()).map(|t| t.green).unwrap_or(0x50FA7B)
-}
-
-// —— 当前主题记录（进程内；持久化在 db/theme.json，由 store/main 管理）——
-
-use std::cell::Cell;
-thread_local! {
-    static CURRENT: Cell<&'static str> = const { Cell::new(DEFAULT_THEME) };
-}
-
-/// 当前主题名（仅供日志/调试；UI 状态以 AppState.current_theme 为准）
-pub fn current() -> &'static str {
-    CURRENT.with(|c| c.get())
-}
-
-fn set_current(name: &'static str) {
-    CURRENT.with(|c| c.set(name));
+    #[test]
+    fn on_color_follows_luminance() {
+        assert_eq!(on_color(0xFFFFFF), Color::hex(0x000000));
+        assert_eq!(on_color(0x000000), Color::hex(0xFFFFFF));
+    }
 }

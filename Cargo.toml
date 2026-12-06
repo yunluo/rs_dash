@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-gpui-kit = "0.12.0"
+# GUI 框架：cpui（CPU 渲染的即时模式 UI 框架）。
+# rsproxy 镜像的 cpui 0.1.4 包与索引校验和不一致（镜像同步坏了），
+# 改用上游 git tag，保证拿到与 v0.1.4 一致的源码。
+cpui = { git = "https://github.com/DEEIX-AI/cpui", tag = "v0.1.4" }
 # 明文 MQTT（内网 1883），不需要 TLS：关掉默认的 use-rustls，
 # 避免链入 rustls/ring/webpki 整套 TLS 栈（省约数 MB）
 rumqttc = { version = "0.24", default-features = false }
@@ -15,7 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-ini = "0.21"
 chrono = "0.4"
-log = "0.4"
+# std：logger.rs 用了 log::set_boxed_logger（需要 alloc/std）
+log = { version = "0.4", features = ["std"] }
 # Win32_Security：single_instance.rs 的 CreateMutexW 签名引用 SECURITY_ATTRIBUTES，被该 feature 门控
 #   （目前靠 tokio/mio/gpui 的 feature unification 顺带启用，显式声明避免依赖升级后编译失败）
 # Win32_UI_WindowsAndMessaging：win32.rs 的 MessageBoxW（GUI 子系统下无控制台，启动失败靠弹框反馈）
@@ -42,6 +46,9 @@ sha2 = "0.10"
 [build-dependencies]
 # 把 assets/app.ico 嵌入 exe 资源（build.rs，仅 Windows 目标）
 winresource = "0.1"
+
+[dev-dependencies]
+# 探针与无头回归测试（examples/、tests/）复用主依赖里的 cpui，无需另列。
 
 [lints.clippy]
 # unsafe 块必须带 SAFETY 注释（当前 2 处均已合规，防止将来新增时漏写）

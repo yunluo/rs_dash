@@ -1,171 +1,45 @@
+//! 底部发布栏：主题输入（带历史下拉）+ 载荷输入（多行）+ 发布/清空按钮。
+//!
+//! 照搬原 gpui 版布局：上行「主题 + 输入框 + ▼历史 + 发布 + 清空」，
+//! 下行「↑/↓ 历史 + 载荷文本域」。
+//!
+//! 与原版的差异：cpui 的多行输入框里回车是换行，无法同时做到「回车发布」，
+//! 因此发布改为「Ctrl+Enter 发布」+ 发布按钮。
+
 use crate::bridge::MqttHandle;
 use crate::state::{AppState, ConnState, DraftFill};
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-};
-use gpui_kit::*;
+use cpui::{IconName, Ui};
 
 pub struct PublishBarView {
-    state: gpui::Entity<AppState>,
-    mqtt: MqttHandle,
-    topic: gpui::Entity<InputState>,
-    payload: gpui::Entity<TextareaState>,
+    /// 发布主题草稿
+    pub topic: String,
+    /// 发布载荷草稿
+    pub payload: String,
     /// ↑/↓ 历史浏览游标（None=不在浏览模式）
-    hist_idx: Option<usize>,
+    pub hist_idx: Option<usize>,
     /// 进入浏览模式前的草稿
-    hist_draft: Option<String>,
+    pub hist_draft: Option<String>,
 }
 
-impl PublishBarView {
-    pub fn new(
-        state: gpui::Entity<AppState>,
-        mqtt: MqttHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let topic = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("主题")
-                .clean_on_escape()
-        });
-        let payload = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(3)
-                .submit_on_enter(true)
-                .placeholder("消息内容（Enter 发布 / Shift+Enter 换行）")
-        });
-
-        // 草稿填充（命令面板/发现菜单 唯一消费者）；set_value 需要 Window，
-        // 因此推迟到 effect 末尾再取当前活动窗口执行。
-        cx.observe(&state, |this, state, cx| {
-            let draft = state.update(cx, |s, _| s.take_draft());
-            if let Some(DraftFill { topic, payload }) = draft {
-                let topic_entity = this.topic.clone();
-                let payload_entity = this.payload.clone();
-                cx.defer(move |cx| {
-                    let Some(handle) = cx.active_window() else {
-                        return;
-                    };
-                    let _ = handle.update(cx, move |_, window, cx| {
-                        if let Some(t) = topic {
-                            topic_entity
-                                .update(cx, |s, cx| s.set_value(t, window, cx));
-                        }
-                        // 空 payload 表示「只换主题」（发现菜单点击），保留当前消息内容
-                        if !payload.is_empty() {
-                            payload_entity
-                                .update(cx, |s, cx| s.set_value(payload, window, cx));
-                        }
-                    });
-                });
-            }
-            cx.notify();
-        })
-        .detach();
-
-        // Enter 发布（submit_on_enter 使 Enter 产生 PressEnter；Shift+Enter 仍换行）
-        cx.subscribe(&payload, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.do_publish(cx);
-            }
-        })
-        .detach();
-
+impl Default for PublishBarView {
+    fn default() -> Self {
         Self {
-            state,
-            mqtt,
-            topic,
-            payload,
+            topic: String::new(),
+            payload: String::new(),
             hist_idx: None,
             hist_draft: None,
         }
     }
+}
 
-    fn do_publish(&mut self, cx: &mut Context<Self>) {
-        let topic = self.topic.read(cx).value().trim().to_string();
-        if topic.is_empty() {
-            return;
-        }
-        // 未连接时不假装已发送：弹提示并停止（原版行为，且防止 echo 被误标记）
-        if self.state.read(cx).conn != ConnState::Connected {
-            cx.defer(move |cx| {
-                let Some(handle) = cx.active_window() else {
-                    return;
-                };
-                let _ = handle.update(cx, move |_, window, cx| {
-                    window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title("发布失败")
-                            .description("未连接到 Broker，请先在「连接 → MQTT 连接」建立连接")
-                    });
-                });
-            });
-            return;
-        }
-        let payload = self.payload.read(cx).value().to_string();
-        // delete_file 防误删：受保护目录本身直接拦截（与 mqtt_dash 发布前校验一致）
-        if crate::commands::is_blocked_delete(&payload) {
-            let target = crate::commands::delete_file_target(&payload).unwrap_or_default();
-            log::warn!("delete_file 被拦截，目标在禁止清单: {target}");
-            cx.defer(move |cx| {
-                let Some(handle) = cx.active_window() else {
-                    return;
-                };
-                let _ = handle.update(cx, move |_, window, cx| {
-                    window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title("禁止删除")
-                            .description(format!("目标路径在禁止清单内，无法删除:\n{target}"))
-                    });
-                });
-            });
-            return;
-        }
-        let state = self.state.clone();
-        let mqtt = self.mqtt.clone();
-
-        state.update(cx, |s, cx| {
-            // 回声：2s 内同 topic+payload 不入日志（仍照常发布，等价 mqtt_dash）
-            let suppressed = s.echo.suppressed(&topic, &payload);
-            s.echo.mark(&topic, &payload);
-            mqtt.publish(topic.clone(), payload.clone());
-            if !suppressed {
-                s.push_entry(topic.clone(), payload.clone(), true);
-            }
-            if !payload.trim().is_empty() {
-                s.push_payload_history(payload.clone());
-            }
-            s.topic_history = crate::store::add_topic(std::mem::take(&mut s.topic_history), &topic);
-            if let Err(e) = crate::store::save_topic_history(
-                std::path::Path::new("db/topic_history.json"),
-                &s.topic_history,
-            ) {
-                log::warn!("保存主题历史失败: {e}");
-            }
-            // 自动订阅 {topic}/result（LRU 上限 50，超出退订最旧，防长期挂机累积）
-            if s.subscribe_result {
-                let (subscribe, unsubscribe) = s.auto_subscribe_result(&topic);
-                if let Some(u) = unsubscribe {
-                    mqtt.unsubscribe(u);
-                }
-                if let Some(t) = subscribe {
-                    mqtt.subscribe(t, 0);
-                }
-            }
-            cx.notify();
-        });
-
-        // 浏览游标复位
-        self.hist_idx = None;
-        self.hist_draft = None;
+impl PublishBarView {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn hist_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let len = self.state.read(cx).payload_history.len();
+    /// 取历史中的上一条（更旧）载荷。
+    fn hist_prev(&mut self, state: &AppState, payload: &mut String) {
+        let len = state.payload_history.len();
         if len == 0 {
             return;
         }
@@ -175,157 +49,209 @@ impl PublishBarView {
             Some(i) => (i + 1).min(len - 1),
         };
         if self.hist_idx.is_none() {
-            self.hist_draft = Some(self.payload.read(cx).value().to_string());
+            self.hist_draft = Some(payload.clone());
         }
-        let val = self.state.read(cx).payload_history[cur].clone();
-        self.payload
-            .update(cx, |s, cx| s.set_value(&val, window, cx));
+        *payload = state.payload_history[cur].clone();
         self.hist_idx = Some(cur);
     }
 
-    fn hist_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 取历史中的下一条（更新）载荷；到底回到草稿。
+    fn hist_next(&mut self, state: &AppState, payload: &mut String) {
         let Some(idx) = self.hist_idx else { return };
         if idx == 0 {
             // 回到草稿
             if let Some(d) = self.hist_draft.clone() {
-                self.payload
-                    .update(cx, |s, cx| s.set_value(&d, window, cx));
+                *payload = d;
             }
             self.hist_idx = None;
             self.hist_draft = None;
             return;
         }
         let idx = idx - 1;
-        let val = self.state.read(cx).payload_history[idx].clone();
-        self.payload
-            .update(cx, |s, cx| s.set_value(&val, window, cx));
+        *payload = state.payload_history[idx].clone();
         self.hist_idx = Some(idx);
     }
 }
 
-impl Render for PublishBarView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let topic_menu = self.topic.clone();
-        let state_menu = self.state.clone();
-
-        v_flex()
-            .w_full()
-            .h(px(96.))
-            .px_2()
-            .py_1()
-            .gap_1()
-            .border_t_1()
-            .border_color(cx.theme().colors.border)
-            // 行 1：主题 + 发布/取消
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Label::new("主题"))
-                    .child(
-                        Input::new(&self.topic).small().cleanable(true).suffix(
-                            Button::new("topic-history")
-                                .ghost()
-                                .xsmall()
-                                .label("▼")
-                                .dropdown_menu(move |menu, _, cx| {
-                                    // 菜单打开时实时读取输入框与历史（输入即过滤）
-                                    let q = topic_menu.read(cx).value().to_lowercase();
-                                    let history: Vec<String> = {
-                                        let s = state_menu.read(cx);
-                                        s.topic_history
-                                            .iter()
-                                            .filter(|t| {
-                                                q.is_empty() || t.to_lowercase().contains(&q)
-                                            })
-                                            .take(20)
-                                            .cloned()
-                                            .collect()
-                                    };
-                                    let mut menu = menu;
-                                    if history.is_empty() {
-                                        menu = menu.item(
-                                            PopupMenuItem::new("（无历史）")
-                                                .on_click(|_, _, _| {}),
-                                        );
-                                    } else {
-                                        for t in history {
-                                            let topic_box = topic_menu.clone();
-                                            let value = t.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(t).on_click(
-                                                    move |_, window, cx| {
-                                                        topic_box.update(cx, |s, cx| {
-                                                            s.set_value(
-                                                                value.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    },
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    menu
-                                }),
-                        ),
-                    )
-                    .child(
-                        Button::new("publish")
-                            .primary()
-                            .label("发布")
-                            .disabled(
-                                self.state.read(cx).conn != ConnState::Connected,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.do_publish(cx))),
-                    )
-                    .child(
-                        // 只清空 payload，不取消任何流程——按钮名要诚实
-                        Button::new("clear-payload").label("清空").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.payload.update(cx, |s, cx| {
-                                    s.set_value("", window, cx);
-                                });
-                                this.hist_idx = None;
-                                this.hist_draft = None;
-                            },
-                        )),
-                    ),
-            )
-            // 行 2：payload + 历史按钮
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("hist-prev")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("↑")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.hist_prev(window, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-next")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("↓")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.hist_next(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Textarea::new(&self.payload).small().h(px(56.))),
-                    ),
-            )
+/// 执行发布：与原版一致（未连接拦截、delete_file 拦截、回声抑制、历史落盘、
+/// 自动订阅 {topic}/result）。
+pub fn do_publish(
+    state: &mut AppState,
+    mqtt: &mut MqttHandle,
+    topic: &str,
+    payload: &str,
+    ui: &mut Ui<'_>,
+) {
+    let topic = topic.trim().to_string();
+    if topic.is_empty() {
+        return;
     }
+    // 未连接时不假装已发送：弹提示并停止（防止 echo 被误标记）
+    if state.conn != ConnState::Connected {
+        ui.alert_dialog("publish_failed", "发布失败")
+            .description("未连接到 Broker，请先在「连接 → MQTT 连接」建立连接")
+            .confirm("知道了");
+        return;
+    }
+    // delete_file 防误删：受保护目录本身直接拦截（与 mqtt_dash 发布前校验一致）
+    if crate::commands::is_blocked_delete(payload) {
+        let target = crate::commands::delete_file_target(payload).unwrap_or_default();
+        log::warn!("delete_file 被拦截，目标在禁止清单: {target}");
+        ui.alert_dialog("blocked_delete", "禁止删除")
+            .description(format!("目标路径在禁止清单内，无法删除:\n{target}"))
+            .confirm("知道了");
+        return;
+    }
+
+    // 回声：2s 内同 topic+payload 不入日志（仍照常发布，等价 mqtt_dash）
+    let suppressed = state.echo.suppressed(&topic, payload);
+    state.echo.mark(&topic, payload);
+    mqtt.publish(topic.clone(), payload.to_string());
+    if !suppressed {
+        state.push_entry(topic.clone(), payload.to_string(), true);
+    }
+    if !payload.trim().is_empty() {
+        state.push_payload_history(payload.to_string());
+    }
+    state.topic_history = crate::store::add_topic(std::mem::take(&mut state.topic_history), &topic);
+    if let Err(e) = crate::store::save_topic_history(
+        std::path::Path::new("db/topic_history.json"),
+        &state.topic_history,
+    ) {
+        log::warn!("保存主题历史失败: {e}");
+    }
+    // 自动订阅 {topic}/result（LRU 上限 50，超出退订最旧，防长期挂机累积）
+    if state.subscribe_result {
+        let (subscribe, unsubscribe) = state.auto_subscribe_result(&topic);
+        if let Some(u) = unsubscribe {
+            mqtt.unsubscribe(u);
+        }
+        if let Some(s) = subscribe {
+            mqtt.subscribe(s, 0);
+        }
+    }
+}
+
+pub fn render(
+    view: &mut PublishBarView,
+    state: &mut AppState,
+    mqtt: &mut MqttHandle,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let border = t.border;
+    let surface = t.surface;
+    let muted = t.muted_foreground;
+
+    // 草稿填充（命令面板/发现菜单 唯一消费者）：空 payload 表示「只换主题」
+    if let Some(DraftFill { topic, payload }) = state.draft.take() {
+        if let Some(tp) = topic {
+            view.topic = tp;
+        }
+        if !payload.is_empty() {
+            view.payload = payload;
+        }
+    }
+
+    let mut topic = view.topic.clone();
+    let mut payload = view.payload.clone();
+    let connected = state.conn == ConnState::Connected;
+
+    ui.column().w_fill().children(|ui| {
+        // 上边框：原版是 border_t_1，这里用一条分隔线
+        ui.container(cpui::Style::row().w_fill().h(1.0).bg(border));
+        ui.column()
+            .w_fill()
+            // 行1(32) + 间距(4) + 载荷框(56) + 上下留白(8) = 100
+            .h(100.0)
+            .px(8.0)
+            .py(4.0)
+            .gap(4.0)
+            .bg(surface)
+            .children(|ui| {
+                // 行 1：主题 + 历史 + 发布 + 清空
+                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                    ui.text("主题").text_color(muted);
+                    // 主题框撑满整行（原版 gpui 的输入框就是撑满的），占位符也是「主题」
+                    let topic_input = ui
+                        .text_input(&mut topic)
+                        .small()
+                        .w_fill()
+                        .placeholder("主题");
+                    if topic_input.changed() {
+                        view.topic = topic.clone();
+                    }
+                    // 主题历史下拉（输入即过滤，最多 20 条）
+                    // 位置：叠在输入框右端（-18px），与原版「输入框内 suffix 按钮」一致
+                    let (_, hist_btn) = ui
+                        .row()
+                        .w(24.0)
+                        .h(24.0)
+                        .items_center()
+                        .justify_center()
+                        .offset(-18.0, 0.0)
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::ChevronDown);
+                        });
+                    ui.tooltip(&hist_btn, "主题历史");
+                    let q = topic.to_lowercase();
+                    let history: Vec<String> = state
+                        .topic_history
+                        .iter()
+                        .filter(|t| q.is_empty() || t.to_lowercase().contains(&q))
+                        .take(20)
+                        .cloned()
+                        .collect();
+                    ui.dropdown_menu(&hist_btn).children(|ui| {
+                        if history.is_empty() {
+                            ui.menu_item("（无历史）");
+                            return;
+                        }
+                        for item in history {
+                            if ui.menu_item(item.clone()).clicked() {
+                                view.topic = item.clone();
+                                topic = item;
+                            }
+                        }
+                    });
+
+                    let publish_btn = ui.button("发布").primary().disabled(!connected).response();
+                    if publish_btn.clicked() {
+                        do_publish(state, mqtt, &topic, &payload, ui);
+                        view.hist_idx = None;
+                        view.hist_draft = None;
+                    }
+                    // 只清空 payload，不取消任何流程——按钮名要诚实
+                    if ui.button("清空").small().clicked() {
+                        payload.clear();
+                        view.payload.clear();
+                        view.hist_idx = None;
+                        view.hist_draft = None;
+                    }
+                });
+                // 行 2：历史按钮 + 载荷（行必须占满，否则载荷输入框的 w_fill 会塌成 0 宽）
+                ui.row().w_fill().gap(4.0).items_start().children(|ui| {
+                    ui.column().gap(4.0).children(|ui| {
+                        if ui.button("↑").ghost().small().clicked() {
+                            view.hist_prev(state, &mut payload);
+                            view.payload = payload.clone();
+                        }
+                        if ui.button("↓").ghost().small().clicked() {
+                            view.hist_next(state, &mut payload);
+                            view.payload = payload.clone();
+                        }
+                    });
+                    // 3 行文本域（原版 gpui 的 Textarea 高 56px）
+                    let payload_input = ui
+                        .text_input(&mut payload)
+                        .small()
+                        .multiline(3)
+                        .w_fill()
+                        .placeholder("消息内容（Ctrl+Enter 发布）");
+                    if payload_input.changed() {
+                        view.payload = payload.clone();
+                    }
+                });
+            });
+    });
 }
