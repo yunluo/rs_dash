@@ -3,5 +3,4 @@
 /log/
 /Config.ini
 # dist 里现场试跑生成的运行时目录不入库（exe/Config.ini/部署说明保留）
-/dist/db/
-/dist/log/
+dist/

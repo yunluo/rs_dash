@@ -28,7 +28,18 @@ use state::{AppState, ConnState};
 use std::io::Write as _;
 use std::time::Duration;
 
-gpui_kit::actions!(rs_dash, [FocusSearch, ToggleFullscreen, OpenTopicSearch]);
+gpui_kit::actions!(
+    rs_dash,
+    [
+        FocusSearch,
+        ToggleFullscreen,
+        OpenTopicSearch,
+        ScrollLogHome,
+        ScrollLogEnd,
+        ScrollLogPageUp,
+        ScrollLogPageDown
+    ]
+);
 
 /// Ctrl+F 的聚焦目标（由 MessageLogView 注册）
 pub struct SearchTarget(pub Option<gpui::Entity<gpui_kit::component::input::InputState>>);
@@ -39,6 +50,38 @@ impl gpui::Global for SearchTarget {}
 pub struct TopicSearchTarget(pub gpui::Entity<AppState>);
 
 impl gpui::Global for TopicSearchTarget {}
+
+/// 消息日志滚动快捷键（Home/End/PgUp/PgDn）的路由目标（MessageLogView 建好时注册）
+pub struct LogTarget(pub Option<gpui::Entity<widgets::message_log::MessageLogView>>);
+
+impl gpui::Global for LogTarget {}
+
+/// Home/End/PgUp/PgDn 统一路由：取全局 LogTarget，defer 到窗口更新栈外执行。
+/// 任何聚焦的输入框（搜索框/发布栏/对话框输入）都会先消费这四键移动光标
+/// （Input 的绑定挂在更深的 context 上优先派发），不会落到这里；
+/// 对话框打开时忽略，避免操作后台日志。
+fn route_scroll_log(
+    cx: &mut App,
+    f: impl Fn(
+        &mut widgets::message_log::MessageLogView,
+        &mut gpui::Context<widgets::message_log::MessageLogView>,
+    ) + 'static,
+) {
+    let Some(target) = cx.try_global::<LogTarget>().and_then(|g| g.0.clone()) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let Some(handle) = cx.active_window() else {
+            return;
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            target.update(cx, f);
+        });
+    });
+}
 
 /// 启动阶段的致命失败：弹框告知用户 + 尽力写 stderr + 退出。
 ///
@@ -92,6 +135,11 @@ fn main() {
                 KeyBinding::new("ctrl-f", FocusSearch, None),
                 KeyBinding::new("f11", ToggleFullscreen, None),
                 KeyBinding::new("ctrl-shift-f", OpenTopicSearch, None),
+                // 消息日志滚动：全局绑定；焦点在输入框时被输入框绑定优先消费
+                KeyBinding::new("home", ScrollLogHome, None),
+                KeyBinding::new("end", ScrollLogEnd, None),
+                KeyBinding::new("pageup", ScrollLogPageUp, None),
+                KeyBinding::new("pagedown", ScrollLogPageDown, None),
             ]);
             cx.on_action(|_: &ToggleFullscreen, cx| {
                 // 动作派发发生在窗口更新栈内，直接 handle.update 会失败（同 FocusSearch 的坑）
@@ -139,6 +187,20 @@ fn main() {
                         widgets::topic_search::open_topic_search_dialog(window, cx, state.clone());
                     });
                 });
+            });
+
+            // 消息日志滚动快捷键
+            cx.on_action(|_: &ScrollLogHome, cx| {
+                route_scroll_log(cx, |v, cx| v.scroll_log_home(cx));
+            });
+            cx.on_action(|_: &ScrollLogEnd, cx| {
+                route_scroll_log(cx, |v, cx| v.scroll_log_end(cx));
+            });
+            cx.on_action(|_: &ScrollLogPageUp, cx| {
+                route_scroll_log(cx, |v, cx| v.scroll_log_page(true, cx));
+            });
+            cx.on_action(|_: &ScrollLogPageDown, cx| {
+                route_scroll_log(cx, |v, cx| v.scroll_log_page(false, cx));
             });
 
             let app_state = cx.new(|_| {

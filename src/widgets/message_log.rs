@@ -7,6 +7,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -32,6 +33,31 @@ pub struct MessageLogView {
     list: ListState,
     /// 可见集合签名，变化时 reset 列表状态
     last_sig: Option<u64>,
+    /// 滚动条几何（render 每帧算好，供窗口级 mousemove 拖拽用；None=无需滚动）
+    scrollbar_geom: Rc<Cell<Option<ScrollbarGeom>>>,
+    /// 滚动条轨道 bounds（canvas paint 捕获，窗口坐标）
+    scrollbar_track: Rc<Cell<Bounds<Pixels>>>,
+    /// 拖拽抓取偏移（按下时鼠标在拇指内的 y）
+    thumb_grab: Rc<Cell<Pixels>>,
+    /// 上次换算出的滚动偏移（相同则跳过 set+refresh，避免抖动触发的无谓帧）
+    last_thumb_top: Rc<Cell<Option<Pixels>>>,
+}
+
+/// 滚动条几何快照：轨道高/拇指高/拇指 y/最大滚动偏移
+#[derive(Clone, Copy)]
+struct ScrollbarGeom {
+    track_h: Pixels,
+    thumb_h: Pixels,
+    thumb_y: Pixels,
+    max: Pixels,
+}
+
+/// 滚动条配色（主题色快照，打包避免参数过多）
+#[derive(Clone, Copy)]
+struct ScrollbarColors {
+    track: Hsla,
+    thumb: Hsla,
+    thumb_hover: Hsla,
 }
 
 impl MessageLogView {
@@ -43,9 +69,13 @@ impl MessageLogView {
         });
 
         let list = ListState::new(0, ListAlignment::Top, px(300.));
+        // 滚动即刷新窗口：滚动条是外部绘制的覆盖层，位置取自列表的实时偏移
+        list.set_scroll_handler(|_, window, _| window.refresh());
 
         // 注册为 Ctrl+F 的聚焦目标
         cx.set_global(crate::SearchTarget(Some(search.clone())));
+        // 注册为 Home/End/PgUp/PgDn 全局快捷键的路由目标
+        cx.set_global(crate::LogTarget(Some(cx.entity())));
 
         // 搜索词变化：重置高亮导航
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
@@ -70,7 +100,47 @@ impl MessageLogView {
             font_size: 12.,
             list,
             last_sig: None,
+            scrollbar_geom: Rc::new(Cell::new(None)),
+            scrollbar_track: Rc::new(Cell::new(Bounds::default())),
+            thumb_grab: Rc::new(Cell::new(px(0.))),
+            last_thumb_top: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Home：滚到顶部。向上离开底部即脱离自动跟随（否则下一条消息立刻
+    /// 把视图拽回底，翻历史形同虚设）；勾选框随 render 同步显示
+    pub fn scroll_log_home(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = false;
+        self.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    /// End：滚到底并恢复自动滚动（跳到最新即视为想跟随新消息）
+    pub fn scroll_log_end(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = true;
+        self.list.scroll_to_end();
+        cx.notify();
+    }
+
+    /// PageUp/PageDown：翻一屏（视口高度来自上一帧布局）。
+    /// 向上翻页脱离自动跟随（同 Home 的理由）；向下翻不强行重挂跟随，
+    /// 只有 End 才表示「跳到最新」
+    pub fn scroll_log_page(&mut self, up: bool, cx: &mut Context<Self>) {
+        if up {
+            self.autoscroll = false;
+        }
+        let h = self.list.viewport_bounds().size.height;
+        if h > px(0.) {
+            if up {
+                self.list.scroll_by(-h);
+            } else {
+                self.list.scroll_by(h);
+            }
+        }
+        cx.notify();
     }
 
     fn filter_btn(
@@ -96,6 +166,130 @@ impl MessageLogView {
             })
             .into_any_element()
     }
+}
+
+/// 滚动条覆盖层：细轨道 + 拇指，点击轨道跳转、拖拽拇指平滑滚动。
+/// 走 ListState 的 scrollbar_* 支撑 API；move/up 用窗口级监听（canvas paint
+/// 阶段注册、每帧重注册），拖拽移出轨道不丢事件。无滚动空间时不渲染。
+fn scrollbar_element(
+    list: &ListState,
+    geom: &Rc<Cell<Option<ScrollbarGeom>>>,
+    track_bounds: &Rc<Cell<Bounds<Pixels>>>,
+    thumb_grab: &Rc<Cell<Pixels>>,
+    last_thumb_top: &Rc<Cell<Option<Pixels>>>,
+    colors: ScrollbarColors,
+) -> Option<AnyElement> {
+    let g = geom.get()?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(10.))
+            .cursor_pointer()
+            // 越界绘制兜底：拇指 y 计算异常时也不允许溢出轨道
+            .overflow_hidden()
+            .hover(move |s| s.bg(colors.track))
+            .on_mouse_down(MouseButton::Left, {
+                let list = list.clone();
+                let geom = geom.clone();
+                let track_bounds = track_bounds.clone();
+                let thumb_grab = thumb_grab.clone();
+                let last_thumb_top = last_thumb_top.clone();
+                move |ev: &MouseDownEvent, window, cx| {
+                    let Some(g) = geom.get() else { return };
+                    let rel = ev.position.y - track_bounds.get().origin.y;
+                    // 点在拇指上 → 记录抓取偏移原位拖；点在轨道 → 拇指居中跳转
+                    let grab = if rel >= g.thumb_y && rel <= g.thumb_y + g.thumb_h {
+                        rel - g.thumb_y
+                    } else {
+                        g.thumb_h / 2.
+                    };
+                    thumb_grab.set(grab);
+                    list.scrollbar_drag_started();
+                    let travel = (g.track_h - g.thumb_h).max(px(1.));
+                    let top = ((rel - grab) / travel * g.max).max(px(0.)).min(g.max);
+                    last_thumb_top.set(Some(top));
+                    list.set_offset_from_scrollbar(point(px(0.), -top));
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(g.thumb_y)
+                    .right(px(2.))
+                    .w(px(6.))
+                    .h(g.thumb_h)
+                    .bg(colors.thumb)
+                    .hover(move |s| s.bg(colors.thumb_hover)),
+            )
+            // 透明画布仅用于在 paint 阶段捕获轨道 bounds 并注册窗口级拖拽监听
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    {
+                        let list = list.clone();
+                        let geom = geom.clone();
+                        let track_bounds = track_bounds.clone();
+                        let thumb_grab = thumb_grab.clone();
+                        let last_thumb_top = last_thumb_top.clone();
+                        move |bounds, _, window, _| {
+                            track_bounds.set(bounds);
+                            window.on_mouse_event({
+                                let list = list.clone();
+                                let geom = geom.clone();
+                                let track_bounds = track_bounds.clone();
+                                let thumb_grab = thumb_grab.clone();
+                                let last_thumb_top = last_thumb_top.clone();
+                                move |ev: &MouseMoveEvent, phase, window, _| {
+                                    if !phase.bubble()
+                                        || ev.pressed_button != Some(MouseButton::Left)
+                                    {
+                                        return;
+                                    }
+                                    if !list.is_scrollbar_dragging() {
+                                        return;
+                                    }
+                                    let Some(g) = geom.get() else { return };
+                                    let rel = ev.position.y - track_bounds.get().origin.y;
+                                    let travel = (g.track_h - g.thumb_h).max(px(1.));
+                                    let top =
+                                        ((rel - thumb_grab.get()) / travel * g.max)
+                                            .max(px(0.))
+                                            .min(g.max);
+                                    // 亚像素抖动换算出的偏移相同则不动、不重绘
+                                    if last_thumb_top.get() == Some(top) {
+                                        return;
+                                    }
+                                    last_thumb_top.set(Some(top));
+                                    list.set_offset_from_scrollbar(point(px(0.), -top));
+                                    window.refresh();
+                                }
+                            });
+                            window.on_mouse_event({
+                                let list = list.clone();
+                                move |ev: &MouseUpEvent, phase, window, _| {
+                                    if !phase.bubble() || ev.button != MouseButton::Left {
+                                        return;
+                                    }
+                                    if !list.is_scrollbar_dragging() {
+                                        return;
+                                    }
+                                    list.scrollbar_drag_ended();
+                                    window.refresh();
+                                }
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element(),
+    )
 }
 
 /// 大小写不敏感查找，返回 (start, end) 字节区间（保证落在 UTF-8 边界）。
@@ -208,11 +402,18 @@ impl Render for MessageLogView {
                 last_id,
             );
 
-            // 列表项集合变化时重置；关闭自动滚动时保留原逻辑位置
+            // 列表项集合变化时重置；关闭自动滚动时保留原逻辑位置；
+            // 拖拽滚动条期间不跳底，否则拖动会被新消息打断。
+            // ⚠️ reset() 会清掉 ListState 内部的拖拽标志，必须先捕获、reset 后
+            // 重新置位（以 reset 时刻的内容高度重新冻结），否则拖拽静默中断
             if self.last_sig != Some(sig) {
+                let was_dragging = self.list.is_scrollbar_dragging();
                 let top = self.list.logical_scroll_top();
                 self.list.reset(visible.len());
-                if self.autoscroll {
+                if was_dragging {
+                    self.list.scrollbar_drag_started();
+                }
+                if self.autoscroll && !was_dragging {
                     self.list.scroll_to_end();
                 } else {
                     self.list.scroll_to(top);
@@ -311,6 +512,40 @@ impl Render for MessageLogView {
         let muted = cx.theme().muted_foreground;
         let dim = cx.theme().colors.border;
         let fg = cx.theme().foreground;
+        // 滚动条几何：基于上一帧布局数据（首帧视口为 0 / 内容不足一屏则不显示）
+        let viewport_h = self.list.viewport_bounds().size.height;
+        let max = self.list.max_offset_for_scrollbar().y;
+        let offset = -self.list.scroll_px_offset_for_scrollbar().y;
+        let scrollbar = if viewport_h > px(0.) && max > px(0.) {
+            let thumb_h = (viewport_h * (viewport_h / (viewport_h + max)))
+                .max(px(24.))
+                .min(viewport_h);
+            let travel = viewport_h - thumb_h;
+            // scroll_to_end 的 anchor 会取到整份内容高度（> max），必须 clamp
+            // 到轨道行程内，否则拇指溢出轨道画到下方发布栏区域
+            let thumb_y = (travel * (offset / max)).max(px(0.)).min(travel);
+            self.scrollbar_geom.set(Some(ScrollbarGeom {
+                track_h: viewport_h,
+                thumb_h,
+                thumb_y,
+                max,
+            }));
+            scrollbar_element(
+                &self.list,
+                &self.scrollbar_geom,
+                &self.scrollbar_track,
+                &self.thumb_grab,
+                &self.last_thumb_top,
+                ScrollbarColors {
+                    track: cx.theme().colors.scrollbar,
+                    thumb: cx.theme().colors.scrollbar_thumb,
+                    thumb_hover: cx.theme().colors.scrollbar_thumb_hover,
+                },
+            )
+        } else {
+            self.scrollbar_geom.set(None);
+            None
+        };
         let nav_view = cx.entity();
 
         v_flex()
@@ -481,11 +716,13 @@ impl Render for MessageLogView {
                         }),
                     ),
             )
-            // 日志主体：变高虚拟列表（payload 可多行）；空态显示指引而非空白
+            // 日志主体：变高虚拟列表（payload 可多行）+ 自绘滚动条覆盖层；
+            // 空态显示指引而非空白
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .when_some(empty_hint, |d, hint| {
                         d.flex()
                             .items_center()
@@ -598,7 +835,8 @@ impl Render for MessageLogView {
                         })
                         .size_full()
                     )
-                    }),
+                    })
+                    .children(scrollbar),
             )
             .child(
                 h_flex()
