@@ -162,8 +162,8 @@ pub fn render(
         ui.container(cpui::Style::row().w_fill().h(1.0).bg(border));
         ui.column()
             .w_fill()
-            // 行1(32) + 间距(4) + 载荷框(56) + 上下留白(8) = 100
-            .h(100.0)
+            // 行1(32) + 间距(4) + 载荷框(64) + 上下留白(8) = 108
+            .h(108.0)
             .px(8.0)
             .py(4.0)
             .gap(4.0)
@@ -187,14 +187,13 @@ pub fn render(
                         view.topic = topic.clone();
                     }
                     // 主题历史下拉（输入即过滤，最多 20 条）
-                    // 位置：叠在输入框右端（-18px），与原版「输入框内 suffix 按钮」一致
+                    // cpui 的输入框没有 suffix 按钮位，这里用独立的小箭头按钮（cpui 自身的惯例）
                     let (_, hist_btn) = ui
                         .row()
                         .w(24.0)
                         .h(24.0)
                         .items_center()
                         .justify_center()
-                        .offset(-18.0, 0.0)
                         .children_with_response(|ui| {
                             ui.icon(IconName::ChevronDown);
                         });
@@ -227,7 +226,8 @@ pub fn render(
                         view.hist_draft = None;
                     }
                     // 只清空 payload，不取消任何流程——按钮名要诚实
-                    if ui.button("清空").small().clicked() {
+                    // 尺寸与「发布」一致（原版两个按钮都是默认尺寸）
+                    if ui.button("清空").clicked() {
                         payload.clear();
                         view.payload.clear();
                         view.hist_idx = None;
@@ -246,11 +246,11 @@ pub fn render(
                             view.payload = payload.clone();
                         }
                     });
-                    // 3 行文本域（原版 gpui 的 Textarea 高 56px）
+                    // 4 行文本域（原版 gpui 的 Textarea 高 56px，这里给到 ~64px）
                     let payload_input = ui
                         .text_input(&mut payload)
                         .small()
-                        .multiline(3)
+                        .multiline(4)
                         .w_fill()
                         .placeholder("消息内容（Ctrl+Enter 发布）");
                     if payload_input.changed() {
