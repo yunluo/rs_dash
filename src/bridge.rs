@@ -35,6 +35,12 @@ pub struct MqttHandle {
 }
 
 impl MqttHandle {
+    /// 构造请求句柄。
+    ///
+    /// 契约：`tx` 必须是 **无界** 通道的发送端（main.rs 用 `async_channel::unbounded`）。
+    /// 所有方法用 `send_blocking` 在 UI 线程上同步发送——通道一旦有界且占满，
+    /// UI 线程会在 `state.update` 闭包内被 park 冻结。事件通道（worker→UI）相反，
+    /// 是有界的（见 `mqtt_worker::start`），洪峰下由它形成背压。
     pub fn new(tx: async_channel::Sender<MqttRequest>) -> Self {
         Self { tx }
     }

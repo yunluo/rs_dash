@@ -76,7 +76,7 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     }
                     opts.set_clean_session(true);
                     let (c, el) = AsyncClient::new(opts, CLIENT_CAP);
-                    shared.lock().unwrap().reset_connection();
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).reset_connection();
                     client = Some(c.clone());
                     let _ = ev_tx.send(MqttEvent::Connecting).await;
                     // 事件循环独立任务：永不因请求处理被 cancel，避免半包写入被中断。
@@ -96,11 +96,11 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                         h.abort();
                     }
                     client = None;
-                    shared.lock().unwrap().reset_connection();
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).reset_connection();
                     let _ = ev_tx.send(MqttEvent::Disconnected).await;
                 }
                 MqttRequest::Publish { topic, payload } => {
-                    if !shared.lock().unwrap().connected {
+                    if !shared.lock().unwrap_or_else(|e| e.into_inner()).connected {
                         // QoS0 语义：未连接时丢弃，避免重连后把过期命令发出去
                         log::warn!("未连接，丢弃发布: {topic}");
                         continue;
@@ -114,8 +114,8 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     }
                 }
                 MqttRequest::Subscribe { topic, qos } => {
-                    shared.lock().unwrap().subs.insert(topic.clone(), qos);
-                    if shared.lock().unwrap().connected {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).subs.insert(topic.clone(), qos);
+                    if shared.lock().unwrap_or_else(|e| e.into_inner()).connected {
                         if let Some(c) = &client {
                             if let Err(e) = c.try_subscribe(&topic, to_qos(qos)) {
                                 log::warn!("订阅失败 {topic}: {e}");
@@ -124,8 +124,8 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     }
                 }
                 MqttRequest::Unsubscribe { topic } => {
-                    shared.lock().unwrap().subs.remove(&topic);
-                    if shared.lock().unwrap().connected {
+                    shared.lock().unwrap_or_else(|e| e.into_inner()).subs.remove(&topic);
+                    if shared.lock().unwrap_or_else(|e| e.into_inner()).connected {
                         if let Some(c) = &client {
                             if let Err(e) = c.try_unsubscribe(&topic) {
                                 log::warn!("退订失败 {topic}: {e}");
@@ -134,7 +134,7 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     }
                 }
                 MqttRequest::Rediscover => {
-                    if shared.lock().unwrap().connected {
+                    if shared.lock().unwrap_or_else(|e| e.into_inner()).connected {
                         if let Some(c) = &client {
                             for (t, pl) in discovery::probe_messages() {
                                 if let Err(e) =
@@ -172,7 +172,7 @@ async fn poll_loop(
         match el.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
                 let (subs, has_hash) = {
-                    let mut sh = shared.lock().unwrap();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                     sh.connected = true;
                     sh.failure_reported = false;
                     (sh.subs.clone(), sh.subs.contains_key("#"))
@@ -186,7 +186,7 @@ async fn poll_loop(
                 // `#` 全订时跳过发现主题，避免重复投递
                 if !has_hash {
                     for (t, q) in discovery::discovery_subscriptions() {
-                        let already = shared.lock().unwrap().subs.contains_key(&t);
+                        let already = shared.lock().unwrap_or_else(|e| e.into_inner()).subs.contains_key(&t);
                         if !already {
                             if let Err(e) = client.try_subscribe(&t, to_qos(q)) {
                                 log::warn!("发现订阅失败 {t}: {e}");
@@ -222,7 +222,7 @@ async fn poll_loop(
             Err(e) => {
                 log::warn!("mqtt eventloop error: {e}");
                 let notify = {
-                    let mut sh = shared.lock().unwrap();
+                    let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
                     let was = sh.connected;
                     sh.connected = false;
                     let notify = was || !sh.failure_reported;

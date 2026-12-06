@@ -268,6 +268,6 @@ fn main() {
                     })
                 },
             )
-            .expect("failed to open window");
+            .unwrap_or_else(|e| startup_fail(&format!("窗口创建失败: {e}")));
         });
 }

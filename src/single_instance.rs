@@ -15,15 +15,19 @@ pub fn acquire() -> bool {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if handle.is_null() {
-            // 创建互斥体失败（资源耗尽/名字非法等）：保护不可用。
-            // 不能因此拒绝启动，放行并留下日志便于排查。
-            let err = GetLastError();
-            log::warn!("CreateMutexW 失败（错误码 {err}），单实例保护未生效");
-            return true;
-        }
-        GetLastError() != ERROR_ALREADY_EXISTS
+    // SAFETY: name.as_ptr() 指向上面构造的、以 NUL 结尾的 UTF-16 缓冲区，
+    // 调用期间保持存活；lpMutexAttributes 传 null 表示默认安全属性。
+    // GetLastError 必须紧跟 CreateMutexW 读取，中间不得插入其他 Win32 调用，
+    // 故两个调用合并进同一个块（共享同一前置条件）。
+    let (handle, err) = unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        (h, GetLastError())
+    };
+    if handle.is_null() {
+        // 创建互斥体失败（资源耗尽/名字非法等）：保护不可用。
+        // 不能因此拒绝启动，放行并留下日志便于排查。
+        log::warn!("CreateMutexW 失败（错误码 {err}），单实例保护未生效");
+        return true;
     }
+    err != ERROR_ALREADY_EXISTS
 }

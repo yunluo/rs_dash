@@ -101,10 +101,12 @@ impl RootView {
                                             s.current_theme = applied.to_string();
                                             cx.notify();
                                         });
-                                        let _ = crate::store::save_theme_name(
+                                        if let Err(e) = crate::store::save_theme_name(
                                             std::path::Path::new("db/theme.json"),
                                             applied,
-                                        );
+                                        ) {
+                                            log::warn!("保存主题选择失败: {e}");
+                                        }
                                     }),
                                 );
                             }
