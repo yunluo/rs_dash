@@ -160,7 +160,7 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
     ui.dialog("topic_search")
         .title("搜索主题")
         .children(|ui| {
-            ui.column().w(720.0).h(400.0).gap(8.0).children(|ui| {
+            ui.column().w_fill().h(400.0).gap(8.0).children(|ui| {
                 ui.text(count_text).text_size(12.0).text_color(muted);
                 let input = ui
                     .text_input(&mut query)

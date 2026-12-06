@@ -47,6 +47,10 @@ pub struct DialogsView {
     pub param_values: Vec<String>,
     // —— 命令添加/编辑 ——
     pub cmd_edit_index: Option<usize>,
+    /// 待打开的对话框 key。点击处理器里只记下 key，下一帧在 render 顶部统一
+    /// `ui.open_dialog`：在弹窗内容里直接 open_dialog，同一帧的点击状态会被
+    /// 新弹窗的遮罩判定当成「点了遮罩」，弹窗开一帧就被关掉（管理→编辑就是这个现象）。
+    pub pending_open: Option<&'static str>,
     pub cmd_name: String,
     pub cmd_topic: String,
     pub cmd_payload: String,
@@ -87,7 +91,7 @@ fn save_subscribe_config(s: &AppState) {
 // ============================================
 
 /// 设置对话框：录入原硬编码的地址类配置，存 db/settings.json。
-pub fn open_settings(state: &AppState, view: &mut DialogsView, ui: &mut Ui<'_>) {
+pub fn open_settings(state: &AppState, view: &mut DialogsView) {
     let s = &state.settings;
     view.set_host = s.host.clone();
     view.set_port = s.port.to_string();
@@ -104,11 +108,11 @@ pub fn open_settings(state: &AppState, view: &mut DialogsView, ui: &mut Ui<'_>) 
     view.set_s3_sk = s.s3_sk.clone();
     // 旧 settings.json 无此字段（空值）时默认 FTP
     view.set_source = if s.ids_source == "s3" { "s3" } else { "ftp" }.to_string();
-    ui.open_dialog("settings");
+    view.pending_open = Some("settings");
 }
 
 /// MQTT 连接对话框（重复打开允许重新配置并重连）。
-pub fn open_connect(state: &AppState, view: &mut DialogsView, ui: &mut Ui<'_>) {
+pub fn open_connect(state: &AppState, view: &mut DialogsView) {
     let (host, port, keepalive, client_id, user, pass) = match state.last_conn.as_ref() {
         Some(p) => (
             p.host.clone(),
@@ -134,22 +138,22 @@ pub fn open_connect(state: &AppState, view: &mut DialogsView, ui: &mut Ui<'_>) {
     view.conn_client_id = client_id;
     view.conn_username = user;
     view.conn_password = pass;
-    ui.open_dialog("connect");
+    view.pending_open = Some("connect");
 }
 
 /// 订阅管理对话框
-pub fn open_subscribe(view: &mut DialogsView, ui: &mut Ui<'_>) {
+pub fn open_subscribe(view: &mut DialogsView) {
     view.sub_topic.clear();
-    ui.open_dialog("subscribe");
+    view.pending_open = Some("subscribe");
 }
 
 /// 关于对话框（对齐 mqtt_dash AboutDialog 的信息结构）
-pub fn open_about(ui: &mut Ui<'_>) {
-    ui.open_dialog("about");
+pub fn open_about(view: &mut DialogsView) {
+    view.pending_open = Some("about");
 }
 
 /// 参数设置对话框：确认后把 {param} 替换为输入值并填充发布栏
-pub fn open_param(state: &AppState, view: &mut DialogsView, index: usize, ui: &mut Ui<'_>) {
+pub fn open_param(state: &AppState, view: &mut DialogsView, index: usize) {
     let Some(cmd) = state.commands.get(index) else {
         return;
     };
@@ -162,11 +166,11 @@ pub fn open_param(state: &AppState, view: &mut DialogsView, index: usize, ui: &m
             ParamKind::String | ParamKind::Number => String::new(),
         })
         .collect();
-    ui.open_dialog("param");
+    view.pending_open = Some("param");
 }
 
 /// 命令添加/编辑对话框；`edit: Some(index)` 为编辑
-pub fn open_command_edit(state: &AppState, view: &mut DialogsView, edit: Option<usize>, ui: &mut Ui<'_>) {
+pub fn open_command_edit(state: &AppState, view: &mut DialogsView, edit: Option<usize>) {
     view.cmd_edit_index = edit;
     match edit.and_then(|i| state.commands.get(i)) {
         Some(c) => {
@@ -184,19 +188,14 @@ pub fn open_command_edit(state: &AppState, view: &mut DialogsView, edit: Option<
             view.cmd_favorite = false;
         }
     }
-    ui.open_dialog("command_edit");
+    view.pending_open = Some("command_edit");
 }
 
 /// 命令激活统一入口（面板双击、状态栏「常用」菜单共用）：
 /// 无参命令直接填充发布栏草稿；带参命令弹参数对话框。
 ///
 /// 只填 payload、**不动发布栏主题**：与 mqtt_dash `on_command_click` 一致。
-pub fn activate_command(
-    state: &mut AppState,
-    view: &mut DialogsView,
-    index: usize,
-    ui: &mut Ui<'_>,
-) {
+pub fn activate_command(state: &mut AppState, view: &mut DialogsView, index: usize) {
     let Some(cmd) = state.commands.get(index).cloned() else {
         return;
     };
@@ -207,7 +206,7 @@ pub fn activate_command(
         });
         return;
     }
-    open_param(state, view, index, ui);
+    open_param(state, view, index);
 }
 
 // ============================================
@@ -215,21 +214,29 @@ pub fn activate_command(
 // ============================================
 
 /// 声明全部对话框（内容仅在打开时构建）。
+///
+/// 声明顺序即叠放次序（后声明的在上层）：
+/// 「管理命令」会打开「命令编辑」，所以管理在编辑之前声明。
 pub fn render(view: &mut DialogsView, state: &mut AppState, mqtt: &mut MqttHandle, ui: &mut Ui<'_>) {
+    // 上一帧记下的待打开对话框：在帧首统一打开（此刻点击状态已清空，
+    // 不会被新弹窗的遮罩判定立即关闭）
+    if let Some(key) = view.pending_open.take() {
+        ui.open_dialog(key);
+    }
     render_settings(view, state, ui);
     render_connect(view, state, mqtt, ui);
     render_subscribe(view, state, mqtt, ui);
     render_about(ui);
+    render_command_manage(view, state, ui);
     render_param(view, state, ui);
     render_command_edit(view, state, ui);
-    render_command_manage(view, state, ui);
 }
 
 /// 设置对话框
 fn render_settings(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
     let mut save = false;
     ui.dialog("settings").title("设置").children(|ui| {
-        ui.column().w(460.0).gap(8.0).children(|ui| {
+        ui.column().w_fill().gap(8.0).children(|ui| {
             field(ui, "服务器", &mut view.set_host, "127.0.0.1", false);
             field(ui, "端口", &mut view.set_port, "1883", false);
             field(ui, "心跳(秒)", &mut view.set_keepalive, "60", false);
@@ -335,7 +342,7 @@ fn render_connect(
 ) {
     let mut connect = false;
     ui.dialog("connect").title("MQTT 连接").children(|ui| {
-        ui.column().w(460.0).gap(8.0).children(|ui| {
+        ui.column().w_fill().gap(8.0).children(|ui| {
             // 回车 = 连接（与原 gpui 版对话框的 on_ok 一致）
             let host_input = field(ui, "服务器", &mut view.conn_host, "127.0.0.1", false);
             if host_input.submitted() {
@@ -394,7 +401,7 @@ fn render_subscribe(
     let mut subscribe_all = state.subscribe_all;
     let mut subscribe_result = state.subscribe_result;
     ui.dialog("subscribe").title("订阅管理").children(|ui| {
-        ui.column().w(560.0).gap(8.0).children(|ui| {
+        ui.column().w_fill().gap(8.0).children(|ui| {
             ui.row().gap(8.0).items_center().children(|ui| {
                 let input = ui
                     .text_input(&mut view.sub_topic)
@@ -493,7 +500,7 @@ fn render_subscribe(
 /// 关于对话框
 fn render_about(ui: &mut Ui<'_>) {
     ui.dialog("about").title("关于软件").children(|ui| {
-        ui.column().w(460.0).gap(8.0).children(|ui| {
+        ui.column().w_fill().gap(8.0).children(|ui| {
             ui.text("MQTT 智能化客户端");
             ui.text(format!("版本 {}", crate::version::APP_VERSION)).muted();
             ui.text("基于 cpui 的原生桌面客户端").muted();
@@ -518,7 +525,7 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
     ui.dialog("param")
         .title(format!("参数设置: {}", cmd.name))
         .children(|ui| {
-            ui.column().w(420.0).gap(8.0).children(|ui| {
+            ui.column().w_fill().gap(8.0).children(|ui| {
                 let topic_hint = if cmd.topic.is_empty() {
                     "（使用发布栏当前主题）".to_string()
                 } else {
@@ -598,7 +605,7 @@ fn render_command_edit(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui
     ui.dialog("command_edit")
         .title(if editing { "编辑命令" } else { "添加命令" })
         .children(|ui| {
-            ui.column().w(480.0).gap(8.0).children(|ui| {
+            ui.column().w_fill().gap(8.0).children(|ui| {
                 field(ui, "名称", &mut view.cmd_name, "命令名称", false);
                 field(
                     ui,
@@ -652,7 +659,8 @@ fn render_command_edit(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui
 /// 命令管理对话框：编辑/上移/下移/收藏/删除
 fn render_command_manage(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
     ui.dialog("command_manage").title("管理命令").children(|ui| {
-        ui.column().w(560.0).gap(8.0).children(|ui| {
+        // 行操作按钮较宽，640 才放得下（cpui 按钮比 gpui 的 xsmall 宽）
+        ui.column().w_fill().gap(8.0).children(|ui| {
             if state.commands.is_empty() {
                 ui.text("暂无命令");
             } else {
@@ -678,7 +686,7 @@ fn render_command_manage(view: &mut DialogsView, state: &mut AppState, ui: &mut 
                             });
                             ui.row().gap(4.0).children(|ui| {
                                 if ui.button("编辑").ghost().small().clicked() {
-                                    open_command_edit(state, view, Some(i), ui);
+                                    open_command_edit(state, view, Some(i));
                                 }
                                 if ui.button("↑").ghost().small().clicked() {
                                     state.move_command(i, -1);

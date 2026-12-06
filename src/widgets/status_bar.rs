@@ -243,7 +243,7 @@ pub fn render(
                 }
                 for (i, name) in favs {
                     if ui.menu_item(name).clicked() {
-                        crate::widgets::dialogs::activate_command(state, dialogs, i, ui);
+                        crate::widgets::dialogs::activate_command(state, dialogs, i);
                     }
                 }
             });

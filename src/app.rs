@@ -238,7 +238,7 @@ impl RootApp {
         ui.menu_bar().children(|ui| {
             ui.menu("程式").children(|ui| {
                 if ui.menu_item("关于软件").clicked() {
-                    dialogs::open_about(ui);
+                    dialogs::open_about(&mut self.dialogs);
                 }
                 ui.menu_separator();
                 ui.submenu("主题").children(|ui| {
@@ -269,7 +269,7 @@ impl RootApp {
             });
             ui.menu("连接").children(|ui| {
                 if ui.menu_item("MQTT连接").clicked() {
-                    dialogs::open_connect(&self.state, &mut self.dialogs, ui);
+                    dialogs::open_connect(&self.state, &mut self.dialogs);
                 }
                 if ui.menu_item("断开连接").clicked() {
                     self.mqtt.disconnect();
@@ -278,7 +278,7 @@ impl RootApp {
                     self.state.discovery.clear();
                 }
                 if ui.menu_item("订阅管理").clicked() {
-                    dialogs::open_subscribe(&mut self.dialogs, ui);
+                    dialogs::open_subscribe(&mut self.dialogs);
                 }
             });
             ui.menu("工具").children(|ui| {
@@ -294,7 +294,7 @@ impl RootApp {
                 }
                 ui.menu_separator();
                 if ui.menu_item("设置").clicked() {
-                    dialogs::open_settings(&self.state, &mut self.dialogs, ui);
+                    dialogs::open_settings(&self.state, &mut self.dialogs);
                 }
             });
         });

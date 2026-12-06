@@ -97,7 +97,7 @@ pub fn render(
                         view.selected = Some(master_ix);
                     }
                     if resp.double_clicked() {
-                        crate::widgets::dialogs::activate_command(state, dialogs, master_ix, ui);
+                        crate::widgets::dialogs::activate_command(state, dialogs, master_ix);
                     }
                 });
             if visible.is_empty() {
@@ -113,7 +113,7 @@ pub fn render(
                         ui.open_dialog("command_edit");
                     }
                     if ui.button("⚙ 管理").ghost().small().clicked() {
-                        ui.open_dialog("command_manage");
+                        dialogs.pending_open = Some("command_manage");
                     }
                 });
         });
