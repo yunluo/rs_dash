@@ -7,6 +7,24 @@ use std::time::{Duration, Instant};
 
 pub const MAX_LOG: usize = 5000;
 pub const MAX_PAYLOAD_HISTORY: usize = 50;
+/// 单条消息 payload 字节上限：entries 虽有 5000 条上限，但不限字节时
+/// 几条超大 payload（如误订阅到文件/图片主题）就能占掉数 GB 且永久驻留。
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// 超长 payload 截断到字符边界，并标注原始长度。
+fn truncate_payload(payload: String) -> String {
+    if payload.len() <= MAX_PAYLOAD_BYTES {
+        return payload;
+    }
+    let original_len = payload.len();
+    let mut end = MAX_PAYLOAD_BYTES;
+    while !payload.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = payload[..end].to_string();
+    out.push_str(&format!("\n…[已截断，原始 {} 字节]", original_len));
+    out
+}
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,7 +40,6 @@ pub struct MsgEntry {
     pub time: String,
     pub topic: String,
     pub payload: String,
-    pub qos: u8,
     pub sent: bool,
 }
 
@@ -59,6 +76,9 @@ pub struct AppState {
     pub subscribe_all: bool,
     pub subscribe_result: bool,
     pub subscriptions: Vec<String>,
+    /// 自动订阅的 `{topic}/result`（最旧在前）；与手动订阅分开记录，
+    /// LRU 淘汰时只退订自己加的，不动用户手动订阅的主题。
+    pub auto_result_subs: Vec<String>,
 
     pub draft: Option<DraftFill>,
 }
@@ -92,11 +112,13 @@ impl AppState {
             subscribe_all,
             subscribe_result,
             subscriptions: Vec::new(),
+            auto_result_subs: Vec::new(),
             draft: None,
         }
     }
 
     /// 测试专用（真实构造走 new）
+    #[cfg(test)]
     pub fn new_for_test() -> Self {
         let mut s = Self::new(Vec::new(), Vec::new(), false, false);
         s.commands_path = std::env::temp_dir()
@@ -153,7 +175,8 @@ impl AppState {
     }
 
     /// 收到/发出一条消息（sent=true 时计入发送并做回声过滤由调用方决定）
-    pub fn push_entry(&mut self, topic: String, payload: String, qos: u8, sent: bool) {
+    pub fn push_entry(&mut self, topic: String, payload: String, sent: bool) {
+        let payload = truncate_payload(payload);
         let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.next_id += 1;
         self.entries.push_back(MsgEntry {
@@ -161,7 +184,6 @@ impl AppState {
             time,
             topic,
             payload,
-            qos,
             sent,
         });
         if sent {
@@ -187,8 +209,8 @@ impl AppState {
     }
 
     /// 每秒消息速率（5s 窗口均值；窗口剪枝由 1s 定时器的 prune_rate 负责）
-    pub fn rate_per_sec(&self) -> u64 {
-        self.rate.len() as u64 / 5
+    pub fn rate_per_sec(&self) -> f64 {
+        self.rate.len() as f64 / 5.0
     }
 
     pub fn push_payload_history(&mut self, payload: String) {
@@ -208,6 +230,31 @@ impl AppState {
     pub fn take_draft(&mut self) -> Option<DraftFill> {
         self.draft.take()
     }
+
+    /// 发布后自动订阅 `{topic}/result`（LRU，上限 50）。
+    ///
+    /// 重复发布同一主题只刷新热度不重复订阅；超过上限时退订最旧的一条
+    /// （同步从 `subscriptions` 移除，统计随之更新）。
+    /// 返回 (要订阅的主题, 要退订的主题)。
+    pub fn auto_subscribe_result(&mut self, topic: &str) -> (Option<String>, Option<String>) {
+        const MAX_AUTO_RESULT_SUBS: usize = 50;
+        let rt = format!("{}/result", topic.trim_end_matches('/'));
+        if let Some(pos) = self.auto_result_subs.iter().position(|x| x == &rt) {
+            let v = self.auto_result_subs.remove(pos);
+            self.auto_result_subs.push(v); // 刷新为最近使用
+            return (None, None);
+        }
+        self.auto_result_subs.push(rt.clone());
+        let mut unsubscribe = None;
+        if self.auto_result_subs.len() > MAX_AUTO_RESULT_SUBS {
+            let oldest = self.auto_result_subs.remove(0);
+            self.subscriptions.retain(|x| x != &oldest);
+            unsubscribe = Some(oldest);
+        }
+        self.subscriptions.push(rt.clone());
+        self.stats_subs = self.subscriptions.len() as u64;
+        (Some(rt), unsubscribe)
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +265,7 @@ mod tests {
     fn push_entry_caps_at_5000_and_counts() {
         let mut s = AppState::new_for_test();
         for i in 0..5005 {
-            s.push_entry(format!("t/{i}"), "p".to_string(), 0, false);
+            s.push_entry(format!("t/{i}"), "p".to_string(), false);
         }
         assert_eq!(s.entries.len(), 5000);
         assert_eq!(s.stats_recv, 5005);
@@ -228,8 +275,8 @@ mod tests {
     #[test]
     fn sent_entries_count_separately() {
         let mut s = AppState::new_for_test();
-        s.push_entry("t".into(), "p".into(), 0, true);
-        s.push_entry("t".into(), "p".into(), 0, false);
+        s.push_entry("t".into(), "p".into(), true);
+        s.push_entry("t".into(), "p".into(), false);
         assert_eq!(s.stats_sent, 1);
         assert_eq!(s.stats_recv, 1);
     }
@@ -249,12 +296,56 @@ mod tests {
     }
 
     #[test]
-    fn rate_per_sec_is_floor_of_window_count() {
+    fn rate_per_sec_is_window_count_over_five() {
         let mut s = AppState::new_for_test();
         for _ in 0..8 {
             s.rate.push_back(std::time::Instant::now());
         }
-        assert_eq!(s.rate_per_sec(), 1); // 8/5 向下取整，区别于未剪枝的 14/5=2
+        assert_eq!(s.rate_per_sec(), 1.6); // 8/5=1.6，一位小数可表达 <5 条/s 的低速
+        let mut s2 = AppState::new_for_test();
+        s2.rate.push_back(std::time::Instant::now());
+        assert_eq!(s2.rate_per_sec(), 0.2); // 1/5=0.2，不再是整数除法下的恒 0
+    }
+
+    #[test]
+    fn push_entry_truncates_oversized_payload() {
+        let mut s = AppState::new_for_test();
+        // 120KB，且 64KB 处不在字符边界（"汉"=3 字节，65536 % 3 = 1）
+        let big = "汉".repeat(40 * 1024);
+        s.push_entry("t".into(), big, false);
+        let e = s.entries.back().unwrap();
+        assert!(
+            e.payload.len() <= crate::state::MAX_PAYLOAD_BYTES + 64,
+            "截断后应不超过上限加标注长度"
+        );
+        assert!(e.payload.contains("已截断"), "应带截断标注");
+        assert!(e.payload.ends_with("已截断，原始 122880 字节]"));
+        // 短消息原样保留
+        s.push_entry("t".into(), "小消息".into(), false);
+        assert_eq!(s.entries.back().unwrap().payload, "小消息");
+    }
+
+    #[test]
+    fn auto_subscribe_result_lru_evicts_oldest() {
+        let mut s = AppState::new_for_test();
+        for i in 0..50 {
+            let expected = format!("t/{i}/result");
+            let (sub, unsub) = s.auto_subscribe_result(&format!("t/{i}"));
+            assert_eq!(sub.as_deref(), Some(expected.as_str()));
+            assert!(unsub.is_none(), "上限内不应退订");
+        }
+        assert_eq!(s.auto_result_subs.len(), 50);
+        // 第 51 个：最旧的 t/0 被退订
+        let (sub, unsub) = s.auto_subscribe_result("t/50");
+        assert_eq!(sub.as_deref(), Some("t/50/result"));
+        assert_eq!(unsub.as_deref(), Some("t/0/result"));
+        assert!(!s.subscriptions.iter().any(|x| x == "t/0/result"));
+        // 重复发布只刷新热度
+        let (sub, unsub) = s.auto_subscribe_result("t/1");
+        assert!(sub.is_none() && unsub.is_none());
+        // t/1 已刷新为最新 → 下一个淘汰的是 t/2 而不是 t/1
+        let (_, unsub) = s.auto_subscribe_result("t/51");
+        assert_eq!(unsub.as_deref(), Some("t/2/result"));
     }
 
     #[test]

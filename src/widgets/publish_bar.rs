@@ -1,11 +1,11 @@
 use crate::bridge::MqttHandle;
-use crate::state::{AppState, DraftFill};
+use crate::state::{AppState, ConnState, DraftFill};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
 };
 use gpui_kit::*;
 
@@ -90,6 +90,22 @@ impl PublishBarView {
         if topic.is_empty() {
             return;
         }
+        // 未连接时不假装已发送：弹提示并停止（原版行为，且防止 echo 被误标记）
+        if self.state.read(cx).conn != ConnState::Connected {
+            cx.defer(move |cx| {
+                let Some(handle) = cx.active_window() else {
+                    return;
+                };
+                let _ = handle.update(cx, move |_, window, cx| {
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        alert
+                            .title("发布失败")
+                            .description("未连接到 Broker，请先在「连接 → MQTT 连接」建立连接")
+                    });
+                });
+            });
+            return;
+        }
         let payload = self.payload.read(cx).value().to_string();
         // delete_file 防误删：受保护目录本身直接拦截（与 mqtt_dash 发布前校验一致）
         if crate::commands::is_blocked_delete(&payload) {
@@ -118,7 +134,7 @@ impl PublishBarView {
             s.echo.mark(&topic, &payload);
             mqtt.publish(topic.clone(), payload.clone());
             if !suppressed {
-                s.push_entry(topic.clone(), payload.clone(), 0, true);
+                s.push_entry(topic.clone(), payload.clone(), true);
             }
             if !payload.trim().is_empty() {
                 s.push_payload_history(payload.clone());
@@ -130,13 +146,14 @@ impl PublishBarView {
             ) {
                 log::warn!("保存主题历史失败: {e}");
             }
-            // 自动订阅 {topic}/result
+            // 自动订阅 {topic}/result（LRU 上限 50，超出退订最旧，防长期挂机累积）
             if s.subscribe_result {
-                let rt = format!("{}/result", topic.trim_end_matches('/'));
-                if !s.subscriptions.contains(&rt) {
-                    s.subscriptions.push(rt.clone());
-                    s.stats_subs = s.subscriptions.len() as u64;
-                    mqtt.subscribe(rt, 0);
+                let (subscribe, unsubscribe) = s.auto_subscribe_result(&topic);
+                if let Some(u) = unsubscribe {
+                    mqtt.unsubscribe(u);
+                }
+                if let Some(t) = subscribe {
+                    mqtt.subscribe(t, 0);
                 }
             }
             cx.notify();
@@ -258,10 +275,14 @@ impl Render for PublishBarView {
                         Button::new("publish")
                             .primary()
                             .label("发布")
+                            .disabled(
+                                self.state.read(cx).conn != ConnState::Connected,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.do_publish(cx))),
                     )
                     .child(
-                        Button::new("cancel").label("取消").on_click(cx.listener(
+                        // 只清空 payload，不取消任何流程——按钮名要诚实
+                        Button::new("clear-payload").label("清空").on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.payload.update(cx, |s, cx| {
                                     s.set_value("", window, cx);

@@ -23,6 +23,20 @@ const PURPLE: u32 = 0xBD93F9;
 const RED: u32 = 0xFF5555;
 const YELLOW: u32 = 0xF1FA8C;
 
+// —— 供组件引用的主题色（避免散落硬编码）——
+/// 搜索高亮背景（Dracula 黄）
+pub const HIGHLIGHT_BG: u32 = YELLOW;
+/// 当前匹配高亮背景（Dracula 橙）
+pub const HIGHLIGHT_ACTIVE_BG: u32 = ORANGE;
+/// 高亮背景上的文字色（Dracula 背景，保证对比）
+pub const HIGHLIGHT_FG: u32 = BG;
+/// 日志「发送」方向色（Dracula 紫）
+pub const DIR_SENT: u32 = PURPLE;
+/// 日志「接收」方向色（Dracula 绿）
+pub const DIR_RECV: u32 = GREEN;
+/// 次要文字（在 COMMENT #6272A4 基础上提亮，12px 中文可读）
+const MUTED_FG: u32 = 0x7A8AB8;
+
 /// `#RRGGBB` → `Hsla`
 fn hex(v: u32) -> Hsla {
     rgb(v).into()
@@ -53,7 +67,7 @@ pub fn apply_dracula(cx: &mut App) {
         c.border = hex(CURRENT_LINE);
         c.window_border = hex(CURRENT_LINE);
         c.muted = hex(BG_LIGHT);
-        c.muted_foreground = hex(COMMENT);
+        c.muted_foreground = hex(MUTED_FG);
         c.accent = hex(CURRENT_LINE);
         c.accent_foreground = hex(FG);
         c.selection = hex(CURRENT_LINE);

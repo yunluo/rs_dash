@@ -80,10 +80,13 @@ fn main() {
                 KeyBinding::new("f11", ToggleFullscreen, None),
             ]);
             cx.on_action(|_: &ToggleFullscreen, cx| {
-                let Some(handle) = cx.active_window() else {
-                    return;
-                };
-                let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
+                // 动作派发发生在窗口更新栈内，直接 handle.update 会失败（同 FocusSearch 的坑）
+                cx.defer(move |cx| {
+                    let Some(handle) = cx.active_window() else {
+                        return;
+                    };
+                    let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
+                });
             });
             cx.on_action(|_: &FocusSearch, cx| {
                 let Some(target) = cx.try_global::<SearchTarget>().and_then(|g| g.0.clone()) else {
@@ -131,47 +134,65 @@ fn main() {
             let events = mqtt_worker::start(req_rx);
 
             // MQTT 事件 → AppState（UI 桥接任务）
+            // 批量消费：一次 update 把通道里积压的事件最多取 256 条处理完，只 notify 一次；
+            // 批间让出执行权，洪峰下绘制与 1s 定时器不被饿死（事件通道有界，见 mqtt_worker::start）。
             cx.spawn({
                 let state = app_state.clone();
                 async move |cx| {
-                    while let Ok(ev) = events.recv().await {
+                    while let Ok(first) = events.recv().await {
                         cx.update(|cx| {
                             state.update(cx, |s, cx| {
-                                match ev {
-                                    MqttEvent::Connecting => s.conn = ConnState::Connecting,
-                                    MqttEvent::Connected {
-                                        host,
-                                        port,
-                                        client_id,
-                                    } => {
-                                        s.conn = ConnState::Connected;
-                                        s.host = host;
-                                        s.port = port;
-                                        s.client_id = client_id;
-                                        s.started_at = Some(std::time::Instant::now());
-                                        s.discovery.clear();
-                                    }
-                                    MqttEvent::Disconnected => {
-                                        s.conn = ConnState::Disconnected;
-                                        s.started_at = None;
-                                        s.discovery.clear();
-                                    }
-                                    MqttEvent::Message { topic, payload } => {
-                                        if !s.echo.suppressed(&topic, &payload) {
-                                            s.push_entry(topic.clone(), payload.clone(), 0, false);
-                                            if s.discovery.on_message(&topic, &payload) {
-                                                log::info!("发现设备: {topic}");
+                                let mut pending = Some(first);
+                                for _ in 0..256 {
+                                    let ev = match pending.take() {
+                                        Some(e) => e,
+                                        None => match events.try_recv() {
+                                            Ok(e) => e,
+                                            Err(_) => break,
+                                        },
+                                    };
+                                    match ev {
+                                        MqttEvent::Connecting => {
+                                            s.conn = ConnState::Connecting
+                                        }
+                                        MqttEvent::Connected {
+                                            host,
+                                            port,
+                                            client_id,
+                                        } => {
+                                            s.conn = ConnState::Connected;
+                                            s.host = host;
+                                            s.port = port;
+                                            s.client_id = client_id;
+                                            s.started_at = Some(std::time::Instant::now());
+                                            s.discovery.clear();
+                                        }
+                                        MqttEvent::Disconnected => {
+                                            s.conn = ConnState::Disconnected;
+                                            s.started_at = None;
+                                            s.discovery.clear();
+                                        }
+                                        MqttEvent::Message { topic, payload } => {
+                                            if !s.echo.suppressed(&topic, &payload) {
+                                                s.push_entry(topic.clone(), payload.clone(), false);
+                                                if s.discovery.on_message(&topic, &payload) {
+                                                    log::info!("发现设备: {topic}");
+                                                }
                                             }
                                         }
-                                    }
-                                    MqttEvent::ThreadDead => {
-                                        s.conn = ConnState::Disconnected;
-                                        s.started_at = None;
+                                        MqttEvent::ThreadDead => {
+                                            s.conn = ConnState::Disconnected;
+                                            s.started_at = None;
+                                        }
                                     }
                                 }
                                 cx.notify();
                             });
                         });
+                        // 批间让出：给绘制与 1s 定时器执行机会
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await;
                     }
                 }
             })

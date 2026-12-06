@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::state::{AppState, ConnState};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -284,9 +284,24 @@ impl Render for MessageLogView {
         let visible = prep.visible.clone();
         let count_text = prep.count_text.clone();
         let total = prep.total;
-        let hl_bg = rgb(0xFFFF00);
-        let hl_active = rgb(0xFF8C00);
+        // 空态：不是空白，而是下一步的指引
+        let empty_hint = if total == 0 {
+            Some(match self.state.read(cx).conn {
+                ConnState::Disconnected => {
+                    "未连接 Broker —— 菜单「连接 → MQTT 连接」后，收发的消息会显示在这里"
+                }
+                _ => "等待消息…（已自动发送主题发现探测）",
+            })
+        } else {
+            None
+        };
+        let hl_bg = rgb(crate::theme::HIGHLIGHT_BG);
+        let hl_active = rgb(crate::theme::HIGHLIGHT_ACTIVE_BG);
+        let hl_fg = rgb(crate::theme::HIGHLIGHT_FG);
+        let sent_color = rgb(crate::theme::DIR_SENT);
+        let recv_color = rgb(crate::theme::DIR_RECV);
         let muted = cx.theme().muted_foreground;
+        let dim = cx.theme().colors.border;
         let fg = cx.theme().foreground;
         let nav_view = cx.entity();
 
@@ -310,17 +325,35 @@ impl Render for MessageLogView {
                             .w(px(220.))
                             .prefix(Icon::new(IconName::Search).small()),
                     )
+                    // 模式选择：选中项高亮为 primary，当前态一目了然
                     .child(
-                        Button::new("filter-mode")
+                        Button::new("mode-filter")
                             .ghost()
                             .xsmall()
-                            .label(if filter_mode { "筛选" } else { "高亮" })
+                            .label("筛选")
                             .when(filter_mode, |b| b.primary())
                             .on_click({
                                 let view = view.clone();
                                 move |_, _, cx| {
                                     view.update(cx, |this, cx| {
-                                        this.filter_mode = !this.filter_mode;
+                                        this.filter_mode = true;
+                                        this.nav_index = 0;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("mode-highlight")
+                            .ghost()
+                            .xsmall()
+                            .label("高亮")
+                            .when(!filter_mode, |b| b.primary())
+                            .on_click({
+                                let view = view.clone();
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.filter_mode = false;
                                         this.nav_index = 0;
                                         cx.notify();
                                     });
@@ -440,10 +473,20 @@ impl Render for MessageLogView {
                         }),
                     ),
             )
-            // 日志主体：变高虚拟列表（payload 可多行）
+            // 日志主体：变高虚拟列表（payload 可多行）；空态显示指引而非空白
             .child(
-                div().flex_1().min_h_0().child(
-                    list(self.list.clone(), move |ix, _, cx| {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .when_some(empty_hint, |d, hint| {
+                        d.flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Label::new(hint).text_color(muted))
+                    })
+                    .when(empty_hint.is_none(), |d| {
+                        d.child(
+                            list(self.list.clone(), move |ix, _, cx| {
                         let s = state_for_list.read(cx);
                         let Some(&orig) = visible.get(ix) else {
                             return div().into_any_element();
@@ -456,7 +499,7 @@ impl Render for MessageLogView {
                         } else {
                             e.payload.clone()
                         };
-                        let highlights = if let Some(ref q) = hl_query {
+                        let highlights_search = if let Some(ref q) = hl_query {
                             let start = starts.get(ix).copied().unwrap_or(0);
                             let count = counts.get(ix).copied().unwrap_or(0);
                             let active_local = nav_current.and_then(|c| {
@@ -479,7 +522,7 @@ impl Render for MessageLogView {
                                         a..b,
                                         HighlightStyle {
                                             background_color: Some(bg.into()),
-                                            color: Some(rgb(0x1F2328).into()),
+                                            color: Some(hl_fg.into()),
                                             ..Default::default()
                                         },
                                     )
@@ -489,14 +532,51 @@ impl Render for MessageLogView {
                             Vec::new()
                         };
                         let arrow = if e.sent { "→" } else { "←" };
-                        // 与 py 版一致：整条消息是一整块同色等宽纯文本
+                        // 与 py 版一致：整条消息是一整块等宽纯文本；层次靠分段着色表达：
+                        // 时间/topic 灰、箭头按方向着色（发=紫/收=绿）、payload 前景色、分隔线更淡。
                         let (block, payload_offset) =
                             format_block(&e.time, arrow, &e.topic, &payload_text);
+                        let time_end = e.time.len() + 2; // "[time]" 全 ASCII
+                        let arrow_start = time_end + 1;
+                        let arrow_end = arrow_start + arrow.len();
+                        let sep_start = payload_offset + payload_text.len() + 1; // payload 后的 '\n'
+                        let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = vec![
+                            (
+                                0..time_end,
+                                HighlightStyle {
+                                    color: Some(muted),
+                                    ..Default::default()
+                                },
+                            ),
+                            (
+                                arrow_start..arrow_end,
+                                HighlightStyle {
+                                    color: Some(
+                                        (if e.sent { sent_color } else { recv_color }).into(),
+                                    ),
+                                    ..Default::default()
+                                },
+                            ),
+                            (
+                                (arrow_end + 1)..payload_offset.saturating_sub(1),
+                                HighlightStyle {
+                                    color: Some(muted),
+                                    ..Default::default()
+                                },
+                            ),
+                            (
+                                sep_start..block.len(),
+                                HighlightStyle {
+                                    color: Some(dim),
+                                    ..Default::default()
+                                },
+                            ),
+                        ];
                         let highlights = highlights
-                            .into_iter()
-                            .map(|(r, style)| {
+                            .drain(..)
+                            .chain(highlights_search.into_iter().map(|(r, style)| {
                                 ((r.start + payload_offset)..(r.end + payload_offset), style)
-                            })
+                            }))
                             .collect::<Vec<_>>();
                         div()
                             .w_full()
@@ -507,10 +587,12 @@ impl Render for MessageLogView {
                             .text_color(fg)
                             .child(StyledText::new(block).with_highlights(highlights))
                             .into_any_element()
-                    })
-                    .size_full(),
-                ),
-            )            .child(
+                        })
+                        .size_full()
+                    )
+                    }),
+            )
+            .child(
                 h_flex()
                     .w_full()
                     .px_2()

@@ -20,12 +20,34 @@ impl StatusBarView {
         Self { state }
     }
 
-    fn dot_color(conn: ConnState) -> gpui::Hsla {
+    fn dot_color(conn: ConnState, cx: &App) -> gpui::Hsla {
+        // 主题语义色（Dracula success/warning/danger），与按钮/日志方向色同一体系
+        let c = &cx.theme().colors;
         match conn {
-            ConnState::Connected => gpui::green(),
-            ConnState::Connecting => gpui::yellow(),
-            ConnState::Disconnected => gpui::red(),
+            ConnState::Connected => c.success,
+            ConnState::Connecting => c.warning,
+            ConnState::Disconnected => c.danger,
         }
+    }
+
+    fn status_text(conn: ConnState) -> &'static str {
+        match conn {
+            ConnState::Connected => "已连接",
+            ConnState::Connecting => "连接中",
+            ConnState::Disconnected => "未连接",
+        }
+    }
+
+    /// 统计项：标签灰、数值亮且等宽（仪器面板式读数）
+    fn stat(label: &'static str, value: String, muted: gpui::Hsla) -> impl IntoElement {
+        h_flex()
+            .gap_1()
+            .child(Label::new(label).text_color(muted))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .child(Label::new(value)),
+            )
     }
 }
 
@@ -33,7 +55,10 @@ impl Render for StatusBarView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.read(cx);
         let conn = s.conn;
-        let host_port = if s.host.is_empty() {
+        let dot_color = Self::dot_color(conn, cx);
+        let muted = cx.theme().muted_foreground;
+        // 断开后不再显示旧 broker（只保留语义占位）
+        let host_port = if conn == ConnState::Disconnected || s.host.is_empty() {
             "未连接".to_string()
         } else {
             format!("{}:{}", s.host, s.port)
@@ -49,7 +74,7 @@ impl Render for StatusBarView {
                 let secs = t.elapsed().as_secs();
                 format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
             })
-            .unwrap_or_else(|| "00:00:00".to_string());
+            .unwrap_or_else(|| "--".to_string());
         let (rate, subs, recv, sent) = (s.rate_per_sec(), s.stats_subs, s.stats_recv, s.stats_sent);
         let discovery_count = s.discovery.total();
         let fav_count = s.commands.iter().filter(|c| c.favorite).count();
@@ -64,10 +89,20 @@ impl Render for StatusBarView {
             .text_size(px(12.))
             .border_t_1()
             .border_color(cx.theme().colors.border)
-            // 左侧：指示灯 + 服务器 + 客户端
-            .child(div().size(px(8.)).rounded_full().bg(Self::dot_color(conn)))
-            .child(Label::new(host_port))
-            .child(Label::new(format!("客户端: {client}")))
+            // 左侧：LED + 状态文字 + 服务器 + 客户端（连接信息等宽）
+            .child(div().size(px(8.)).rounded_full().bg(dot_color))
+            .child(Label::new(Self::status_text(conn)).text_color(dot_color))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .child(Label::new(host_port)),
+            )
+            .child(Label::new("客户端:").text_color(muted))
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .child(Label::new(client)),
+            )
             .child(
                 Button::new("btn-discovery")
                     .ghost()
@@ -79,8 +114,10 @@ impl Render for StatusBarView {
                     .dropdown_menu({
                         let state = state_menu.clone();
                         move |menu, window, cx| {
+                            /// 发现树快照：(厂别, [(群组, [设备])])
+                            type DiscoveryTree = Vec<(String, Vec<(String, Vec<AgentInfo>)>)>;
                             // 菜单展开时按最新发现树重建（与 mqtt_dash aboutToShow 一致）
-                            let tree: Vec<(String, Vec<(String, Vec<AgentInfo>)>)> = {
+                            let tree: DiscoveryTree = {
                                 let s = state.read(cx);
                                 s.discovery
                                     .tree()
@@ -225,13 +262,13 @@ impl Render for StatusBarView {
                         }
                     }),
             )
-            // 右侧统计
+            // 右侧统计：标签灰 / 数值亮且等宽
             .child(div().flex_1())
-            .child(Label::new(format!("时长 {duration}")))
-            .child(Label::new(format!("速率 {rate}/s")))
-            .child(Label::new(format!("订阅 {subs}")))
-            .child(Label::new(format!("消息 {recv}")))
-            .child(Label::new(format!("发送 {sent}")))
-            .child(Label::new(format!("v{APP_VERSION}")))
+            .child(Self::stat("时长:", duration, muted))
+            .child(Self::stat("速率:", format!("{rate:.1}/s"), muted))
+            .child(Self::stat("订阅:", subs.to_string(), muted))
+            .child(Self::stat("消息:", recv.to_string(), muted))
+            .child(Self::stat("发送:", sent.to_string(), muted))
+            .child(Label::new(format!("v{APP_VERSION}")).text_color(muted))
     }
 }

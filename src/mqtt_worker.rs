@@ -31,7 +31,9 @@ impl Shared {
 
 /// 启动 mqtt 线程，返回事件接收端。panic 兜底：ThreadDead。
 pub fn start(requests: async_channel::Receiver<MqttRequest>) -> async_channel::Receiver<MqttEvent> {
-    let (ev_tx, ev_rx) = async_channel::unbounded::<MqttEvent>();
+    // 有界事件通道：洪峰下 producer（poll 任务）等待 UI 消费，形成背压，
+    // 而不是让事件无限堆积直到内存耗尽。1024 条 × 数 KB payload ≈ 上限几 MB。
+    let (ev_tx, ev_rx) = async_channel::bounded::<MqttEvent>(1024);
     std::thread::Builder::new()
         .name("mqtt".to_string())
         .spawn(move || {

@@ -78,14 +78,46 @@ pub fn open_connect_dialog(
             host.focus_handle(cx).focus(window, cx);
         }
 
-        let host_v = host.clone();
-        let port_v = port.clone();
-        let keepalive_v = keepalive.clone();
-        let client_id_v = client_id.clone();
-        let username_v = username.clone();
-        let password_v = password.clone();
-        let state_ok = state.clone();
-        let mqtt_ok = mqtt.clone();
+        // 确认逻辑：回车（Dialog 的 enter→Confirm→on_ok）与「连接」按钮共用；
+        // 返回 false（校验未过）时对话框保持打开。
+        type ConfirmFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+        let confirm_connect: ConfirmFn = {
+            let host_v = host.clone();
+            let port_v = port.clone();
+            let keepalive_v = keepalive.clone();
+            let client_id_v = client_id.clone();
+            let username_v = username.clone();
+            let password_v = password.clone();
+            let state_ok = state.clone();
+            let mqtt_ok = mqtt.clone();
+            Rc::new(move |_window, cx| {
+                let host = host_v.read(cx).value().trim().to_string();
+                if host.is_empty() {
+                    return false;
+                }
+                let params = ConnParams {
+                    host,
+                    port: port_v.read(cx).value().trim().parse().unwrap_or(1883),
+                    keepalive: keepalive_v.read(cx).value().trim().parse().unwrap_or(60),
+                    client_id: client_id_v.read(cx).value().trim().to_string(),
+                    username: Some(username_v.read(cx).value().trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    password: Some(password_v.read(cx).value().to_string())
+                        .filter(|s| !s.is_empty()),
+                };
+                state_ok.update(cx, |s, cx| {
+                    s.last_conn = Some(params.clone());
+                    s.conn = ConnState::Connecting;
+                    s.host = params.host.clone();
+                    s.port = params.port;
+                    s.client_id = params.client_id.clone();
+                    s.started_at = None;
+                    cx.notify();
+                });
+                mqtt_ok.connect(params);
+                true
+            })
+        };
 
         dialog
             .title("MQTT 连接")
@@ -111,45 +143,18 @@ pub fn open_connect_dialog(
                         Button::new("conn-ok")
                             .primary()
                             .label("连接")
-                            .on_click(move |_, window, cx| {
-                                let host = host_v.read(cx).value().trim().to_string();
-                                if host.is_empty() {
-                                    return;
+                            .on_click({
+                                let confirm_connect = confirm_connect.clone();
+                                move |_, window, cx| {
+                                    if confirm_connect(window, cx) {
+                                        window.close_dialog(cx);
+                                    }
                                 }
-                                let params = ConnParams {
-                                    host,
-                                    port: port_v
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .parse()
-                                        .unwrap_or(1883),
-                                    keepalive: keepalive_v
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .parse()
-                                        .unwrap_or(60),
-                                    client_id: client_id_v.read(cx).value().trim().to_string(),
-                                    username: Some(username_v.read(cx).value().trim().to_string())
-                                        .filter(|s| !s.is_empty()),
-                                    password: Some(password_v.read(cx).value().to_string())
-                                        .filter(|s| !s.is_empty()),
-                                };
-                                state_ok.update(cx, |s, cx| {
-                                    s.last_conn = Some(params.clone());
-                                    s.conn = ConnState::Connecting;
-                                    s.host = params.host.clone();
-                                    s.port = params.port;
-                                    s.client_id = params.client_id.clone();
-                                    s.started_at = None;
-                                    cx.notify();
-                                });
-                                mqtt_ok.connect(params);
-                                window.close_dialog(cx);
                             }),
                     ),
             )
+            // 回车默认确认（gpui Dialog 的 enter→Confirm 动作走这里；默认回调会直接关窗）
+            .on_ok(move |_, window, cx| confirm_connect(window, cx))
     });
 }
 
@@ -206,6 +211,8 @@ pub fn open_subscribe_dialog(
                                 mqtt_row.unsubscribe(remove.clone());
                                 state_row.update(cx, |s, cx| {
                                     s.subscriptions.retain(|x| *x != remove);
+                                    // 手动退订也清掉自动订阅记录，避免 LRU 之后又退订一次
+                                    s.auto_result_subs.retain(|x| *x != remove);
                                     s.stats_subs = s.subscriptions.len() as u64;
                                     cx.notify();
                                 });

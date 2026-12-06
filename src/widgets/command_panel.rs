@@ -30,8 +30,9 @@ impl CommandPanelView {
 
 impl Render for CommandPanelView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // (主列表索引, 名称, 是否带参数)
-        let (visible, sig): (Rc<Vec<(usize, String, bool)>>, u64) = {
+        /// 可见命令行：(主列表索引, 名称, 是否带参数)
+        type VisibleCommands = Rc<Vec<(usize, String, bool)>>;
+        let (visible, sig): (VisibleCommands, u64) = {
             let s = self.state.read(cx);
             let visible: Vec<(usize, String, bool)> = s
                 .commands

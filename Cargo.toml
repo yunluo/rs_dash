@@ -5,8 +5,11 @@ edition = "2021"
 
 [dependencies]
 gpui-kit = "0.12.0"
-rumqttc = "0.24"
-tokio = { version = "1", features = ["rt", "macros", "time", "net", "sync"] }
+# 明文 MQTT（内网 1883），不需要 TLS：关掉默认的 use-rustls，
+# 避免链入 rustls/ring/webpki 整套 TLS 栈（省约数 MB）
+rumqttc = { version = "0.24", default-features = false }
+# 实际只用到 runtime/task/time/net；macros/sync 未使用
+tokio = { version = "1", features = ["rt", "time", "net"] }
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,3 +32,7 @@ anyhow = "1"
 lto = "thin"
 strip = true
 codegen-units = 1
+# 按体积优化代码生成（GUI 热路径影响可忽略；比默认 opt-level=3 小一截）
+opt-level = "s"
+# 注意不要加 panic = "abort"：mqtt_worker 依赖 catch_unwind 把 worker 线程
+# 的 panic 转成 ThreadDead 事件，abort 会让整个进程直接死掉。
