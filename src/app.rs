@@ -315,9 +315,6 @@ impl App for RootApp {
         ui.request_repaint_after(std::time::Duration::from_secs(1));
 
         // 全局快捷键
-        if ui.action(Action::FocusSearch) {
-            self.log.focus_search = true;
-        }
         if ui.action(Action::ToggleFullscreen) {
             self.fullscreen = !self.fullscreen;
             ui.set_fullscreen(self.fullscreen);

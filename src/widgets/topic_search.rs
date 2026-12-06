@@ -202,7 +202,8 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
                                     .items_center()
                                     .justify_between()
                                     .when(is_sel, |r| r.bg(sel_bg))
-                                    .hover(move |s| s.bg(hover_bg))
+                                    // 悬停不覆盖选中态，选中行始终可辨认
+                                    .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                                     .children_with_response(|ui| {
                                         ui.text(e.topic.clone()).mono().text_color(fg);
                                         ui.text(format_args!("{} · {}", e.factory, e.group_label))

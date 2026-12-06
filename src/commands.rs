@@ -228,26 +228,6 @@ pub fn parse_params(text: &str) -> Vec<CmdParam> {
         .collect()
 }
 
-/// 命令集合签名：任一字段变化都要重建列表（面板/管理对话框共用）
-#[allow(dead_code)]
-pub fn commands_signature(commands: &[Command]) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    commands.len().hash(&mut h);
-    for c in commands {
-        c.name.hash(&mut h);
-        c.topic.hash(&mut h);
-        c.payload.hash(&mut h);
-        c.params.len().hash(&mut h);
-        for p in &c.params {
-            p.name.hash(&mut h);
-        }
-        c.favorite.hash(&mut h);
-    }
-    h.finish()
-}
-
 /// 读 db/commands.json；缺省/空/损坏 → 回落内置 31 条
 pub fn load_commands(path: &Path) -> Vec<Command> {
     match std::fs::read(path) {

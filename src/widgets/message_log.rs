@@ -97,8 +97,6 @@ pub struct MessageLogView {
     pub autoscroll: bool,
     /// 命中导航游标
     pub nav_index: usize,
-    /// 请求聚焦搜索框（Ctrl+F）
-    pub focus_search: bool,
     cache: LogCache,
     cache_key: Option<CacheKey>,
     /// 单字符宽度缓存（等宽字体下 ASCII 宽度相同）
@@ -115,7 +113,6 @@ impl Default for MessageLogView {
             json_fmt: true,
             autoscroll: true,
             nav_index: 0,
-            focus_search: false,
             cache: LogCache::new(),
             cache_key: None,
             widths: HashMap::new(),
@@ -611,8 +608,6 @@ fn render_toolbar(
     let t = ui.theme();
     let muted = t.muted_foreground;
     let mut query = view.query.clone();
-    let focus = view.focus_search;
-    view.focus_search = false;
 
     ui
         .row()
@@ -643,11 +638,16 @@ fn render_toolbar(
                 .small()
                 .w(190.0)
                 .icon(cpui::IconName::Search)
-                .placeholder("筛选 Payload…");
-            let input = if focus { input.autofocus() } else { input };
+                .placeholder("筛选 Payload…")
+                .response();
             if input.changed() {
                 view.query = query.trim().to_string();
                 view.nav_index = 0;
+            }
+            // Ctrl+F：显式把焦点给搜索框（autofocus 只在控件首次出现时生效，
+            // 用过一次之后再按 Ctrl+F 就没反应了）
+            if ui.action(crate::Action::FocusSearch) {
+                ui.focus(&input);
             }
             let b = ui.button("筛选").small();
             let b = if view.filter_mode { b.primary() } else { b.ghost() };
@@ -733,7 +733,10 @@ fn render_list(
     }
     let resp: Response = list.show(|ui, row| {
         if let Some(line) = lines.get(row) {
-            render_line(ui, line, &t, hl_bg, hl_fg);
+            // 左侧留白 8px（原版日志行的 px_2）
+            ui.row().w_fill().px(8.0).children(|ui| {
+                render_line(ui, line, &t, hl_bg, hl_fg);
+            });
         }
     });
 

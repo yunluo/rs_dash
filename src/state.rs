@@ -265,12 +265,6 @@ impl AppState {
         self.payload_history.truncate(MAX_PAYLOAD_HISTORY);
     }
 
-    /// 取走草稿（一次性；publish_bar 是唯一消费者，需在 state.update 内调用）
-    #[allow(dead_code)]
-    pub fn take_draft(&mut self) -> Option<DraftFill> {
-        self.draft.take()
-    }
-
     /// 发布后自动订阅 `{topic}/result`（LRU，上限 50）。
     ///
     /// 重复发布同一主题只刷新热度不重复订阅；超过上限时退订最旧的一条

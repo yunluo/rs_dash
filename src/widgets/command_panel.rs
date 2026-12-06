@@ -76,8 +76,18 @@ pub fn render(
                         .gap(4.0)
                         .items_center()
                         .when(is_sel, |r| r.bg(sel_bg))
-                        .hover(move |s| s.bg(hover_bg))
+                        // 悬停不能盖掉选中态：否则鼠标停在刚点的那一行上，
+                        // 选中底色被悬停底色覆盖，看起来像没选中
+                        .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                         .children_with_response(|ui| {
+                            // 选中标记条：常驻可见，悬停时也不会消失
+                            ui.container(
+                                Style::row()
+                                    .w(3.0)
+                                    .h(16.0)
+                                    .rounded(2.0)
+                                    .when(is_sel, |s| s.bg(sel_fg)),
+                            );
                             ui.text(name.clone()).text_size(13.0).text_color(fg);
                             if has_params {
                                 ui.text("⚙").text_size(10.0).text_color(muted);
