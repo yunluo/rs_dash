@@ -1,4 +1,4 @@
-//! Dracula 主题（<https://draculatheme.com/>）。
+//! Dracula 主题（<https://draculatheme.com/>）+ Windows 10 风格方角（全部圆角归零）。
 //!
 //! gpui-component 0.12 没有内置 Dracula 预设：先切到暗色模式加载已注册的暗色主题，
 //! 再用 [`Theme::update`] 覆盖 `ThemeColor`。`update` 是唯一不会漂移的写入路径——
@@ -37,6 +37,13 @@ pub fn apply_dracula(cx: &mut App) {
         // 写进主题而不是只写在 RootView 上：对话框、下拉菜单、tooltip 挂在根节点之外，
         // 只有主题级字体才会被它们继承。
         theme.font_family = "Microsoft YaHei".into();
+
+        // Windows 10 风格方角：三个圆角字段全部归零。
+        // radius 归零会连带 radius_tokens()/radius_full()/radius_2xl() 等派生档位一起变方，
+        // 一处设置即可覆盖按钮/输入框/列表/对话框/弹出层/滚动条等全部组件。
+        theme.radius = px(0.);
+        theme.radius_lg = px(0.);
+        theme.window_radius = px(0.);
 
         let c = &mut theme.colors;
 
