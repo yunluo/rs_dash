@@ -16,7 +16,14 @@ pub fn acquire() -> bool {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        let _handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            // 创建互斥体失败（资源耗尽/名字非法等）：保护不可用。
+            // 不能因此拒绝启动，放行并留下日志便于排查。
+            let err = GetLastError();
+            log::warn!("CreateMutexW 失败（错误码 {err}），单实例保护未生效");
+            return true;
+        }
         GetLastError() != ERROR_ALREADY_EXISTS
     }
 }
