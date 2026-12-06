@@ -34,13 +34,17 @@ fn field(label: &'static str, input: &gpui::Entity<InputState>) -> impl IntoElem
 /// 设置对话框：录入原硬编码的地址类配置，存 db/settings.json。
 /// 回车（on_ok）= 保存；校验不过不关窗。
 pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Entity<AppState>) {
-    let (host_s, port_s, keepalive_s, screen_s) = {
+    let (host_s, port_s, keepalive_s, screen_s, ftp_host_s, ftp_path_s, ftp_user_s, ftp_pass_s) = {
         let s = state.read(cx);
         (
             s.settings.host.clone(),
             s.settings.port.to_string(),
             s.settings.keepalive.to_string(),
             s.settings.screen_base_url.clone(),
+            s.settings.ftp_host.clone(),
+            s.settings.ftp_base_path.clone(),
+            s.settings.ftp_user.clone(),
+            s.settings.ftp_pass.clone(),
         )
     };
 
@@ -48,6 +52,14 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
     let port = cx.new(|cx| InputState::new(window, cx).default_value(port_s));
     let keepalive = cx.new(|cx| InputState::new(window, cx).default_value(keepalive_s));
     let screen = cx.new(|cx| InputState::new(window, cx).default_value(screen_s));
+    let ftp_host = cx.new(|cx| InputState::new(window, cx).default_value(ftp_host_s));
+    let ftp_path = cx.new(|cx| InputState::new(window, cx).default_value(ftp_path_s));
+    let ftp_user = cx.new(|cx| InputState::new(window, cx).default_value(ftp_user_s));
+    let ftp_pass = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(ftp_pass_s)
+            .masked(true)
+    });
 
     let first_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -61,6 +73,10 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
             let port_v = port.clone();
             let keepalive_v = keepalive.clone();
             let screen_v = screen.clone();
+            let ftp_host_v = ftp_host.clone();
+            let ftp_path_v = ftp_path.clone();
+            let ftp_user_v = ftp_user.clone();
+            let ftp_pass_v = ftp_pass.clone();
             let state_ok = state.clone();
             Rc::new(move |_window, cx| {
                 let host = host_v.read(cx).value().trim().to_string();
@@ -76,11 +92,22 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                     _ => return false, // 心跳至少 10 秒
                 };
                 let screen_base_url = screen_v.read(cx).value().trim().to_string();
+                let ftp_host = ftp_host_v.read(cx).value().trim().to_string();
+                if ftp_host.is_empty() {
+                    return false;
+                }
+                let ftp_base_path = ftp_path_v.read(cx).value().trim().to_string();
+                let ftp_user = ftp_user_v.read(cx).value().trim().to_string();
+                let ftp_pass = ftp_pass_v.read(cx).value().to_string();
                 state_ok.update(cx, |s, cx| {
                     s.settings.host = host;
                     s.settings.port = port;
                     s.settings.keepalive = keepalive;
                     s.settings.screen_base_url = screen_base_url;
+                    s.settings.ftp_host = ftp_host;
+                    s.settings.ftp_base_path = ftp_base_path;
+                    s.settings.ftp_user = ftp_user;
+                    s.settings.ftp_pass = ftp_pass;
                     cx.notify();
                 });
                 if let Err(e) =
@@ -101,7 +128,12 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                     .child(field("服务器", &host))
                     .child(field("端口", &port))
                     .child(field("心跳(秒)", &keepalive))
-                    .child(field("截图URL", &screen)),
+                    .child(field("截图URL", &screen))
+                    .child(Label::new("软件 ID 清单（FTP）").text_size(px(12.)))
+                    .child(field("FTP地址", &ftp_host))
+                    .child(field("FTP路径", &ftp_path))
+                    .child(field("FTP用户", &ftp_user))
+                    .child(field("FTP密码", &ftp_pass)),
             )
             .footer(
                 DialogFooter::new()

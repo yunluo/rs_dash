@@ -80,10 +80,12 @@ impl Render for StatusBarView {
         let fav_count = s.commands.iter().filter(|c| c.favorite).count();
         let state_menu = self.state.clone();
         let screen_state = self.state.clone();
+        let software_menu = self.state.clone();
         let screen_tooltip = s
             .screen_url
             .clone()
             .unwrap_or_else(|| "截图链接（发送 cmd:screen 后自动更新）".to_string());
+        let software_total: usize = s.software_ids.values().map(|v| v.len()).sum();
 
         h_flex()
             .w_full()
@@ -107,6 +109,53 @@ impl Render for StatusBarView {
                 div()
                     .font_family("Consolas")
                     .child(Label::new(client)),
+            )
+            .child(
+                // 软件 ID 清单（FTP 每小时拉取）：厂别子菜单 → 点击复制软件 ID（对齐 mqtt_dash）
+                Button::new("btn-software")
+                    .ghost()
+                    .label(if software_total == 0 {
+                        "软件ID".to_string()
+                    } else {
+                        format!("软件ID({software_total})")
+                    })
+                    .tooltip("点击查看软件ID列表")
+                    .dropdown_menu({
+                        let state = software_menu.clone();
+                        move |menu, window, cx| {
+                            let tree = state.read(cx).software_ids.clone();
+                            if tree.is_empty() {
+                                return menu
+                                    .item(PopupMenuItem::new("（无数据）").on_click(|_, _, _| {}));
+                            }
+                            let mut menu = menu.accessibility_label("软件ID");
+                            for (factory, ids) in tree {
+                                let factory_label = factory.clone();
+                                menu = menu.submenu(
+                                    factory_label,
+                                    window,
+                                    cx,
+                                    move |m2, _window, _cx| {
+                                        let mut m2 = m2;
+                                        for id in ids.clone() {
+                                            m2 = m2.item(
+                                                PopupMenuItem::new(id.clone()).on_click(
+                                                    move |_, _, cx| {
+                                                        // 对齐原版：复制软件 ID 到剪贴板
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(id.clone()),
+                                                        );
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        m2
+                                    },
+                                );
+                            }
+                            menu
+                        }
+                    }),
             )
             .child(
                 Button::new("btn-discovery")

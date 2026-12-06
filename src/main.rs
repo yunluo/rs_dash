@@ -13,6 +13,7 @@ mod mqtt_worker;
 mod single_instance;
 mod state;
 mod store;
+mod software;
 mod theme;
 mod version;
 mod widgets;
@@ -141,7 +142,13 @@ fn main() {
                 });
                 mqtt.subscribe("#".to_string(), 0);
             }
-            let events = mqtt_worker::start(req_rx);
+            // 有界事件通道：洪峰下 producer（poll 任务）等待 UI 消费形成背压，
+            // 而不是让事件无限堆积直到内存耗尽。1024 条 × 数 KB payload ≈ 上限几 MB。
+            // Sender 需要再分一份给软件 ID 后台线程，所以在这里创建。
+            let (ev_tx, events) = async_channel::bounded::<MqttEvent>(1024);
+            mqtt_worker::start(req_rx, ev_tx.clone());
+            // 软件 ID 后台线程（每小时从 FTP 拉取；复用事件通道推送）
+            software::spawn_fetch_thread(ev_tx);
 
             // MQTT 事件 → AppState（UI 桥接任务）
             // 批量消费：一次 update 把通道里积压的事件最多取 256 条处理完，只 notify 一次；
@@ -205,6 +212,9 @@ fn main() {
                                             s.started_at = None;
                                             s.discovery.clear();
                                             thread_dead = true;
+                                        }
+                                        MqttEvent::SoftwareIds(map) => {
+                                            s.software_ids = map;
                                         }
                                     }
                                 }

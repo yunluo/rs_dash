@@ -29,11 +29,16 @@ impl Shared {
     }
 }
 
-/// 启动 mqtt 线程，返回事件接收端。panic 兜底：ThreadDead。
-pub fn start(requests: async_channel::Receiver<MqttRequest>) -> async_channel::Receiver<MqttEvent> {
-    // 有界事件通道：洪峰下 producer（poll 任务）等待 UI 消费，形成背压，
-    // 而不是让事件无限堆积直到内存耗尽。1024 条 × 数 KB payload ≈ 上限几 MB。
-    let (ev_tx, ev_rx) = async_channel::bounded::<MqttEvent>(1024);
+/// 启动 mqtt 线程。panic 兜底：ThreadDead。
+///
+/// `events` 由调用方创建（有界，1024）并传入：软件 ID 后台线程也需要一个
+/// 发送端（复用同一事件通道），所以通道不能在这里私有化创建。
+pub fn start(
+    requests: async_channel::Receiver<MqttRequest>,
+    events: async_channel::Sender<MqttEvent>,
+) {
+    let ev_tx = events.clone();
+    let ev_panic = events.clone();
     std::thread::Builder::new()
         .name("mqtt".to_string())
         .spawn(move || {
@@ -41,11 +46,10 @@ pub fn start(requests: async_channel::Receiver<MqttRequest>) -> async_channel::R
                 std::panic::catch_unwind(AssertUnwindSafe(|| run(ev_tx.clone(), requests)));
             if result.is_err() {
                 log::error!("mqtt 线程 panic");
-                let _ = ev_tx.send_blocking(MqttEvent::ThreadDead);
+                let _ = ev_panic.send_blocking(MqttEvent::ThreadDead);
             }
         })
         .expect("spawn mqtt thread");
-    ev_rx
 }
 
 fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receiver<MqttRequest>) {
@@ -281,7 +285,9 @@ mod tests {
     fn worker_exits_when_request_channel_closes() {
         let (req_tx, req_rx) = async_channel::unbounded::<MqttRequest>();
         drop(req_tx);
-        let ev_rx = start(req_rx);
+        // 与生产路径一致：有界事件通道由调用方创建
+        let (ev_tx, ev_rx) = async_channel::bounded::<MqttEvent>(1024);
+        start(req_rx, ev_tx);
         assert!(matches!(ev_rx.recv_blocking(), Ok(MqttEvent::Disconnected)));
         assert!(ev_rx.recv_blocking().is_err()); // 全部发送端已 drop
     }

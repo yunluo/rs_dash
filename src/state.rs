@@ -110,6 +110,8 @@ pub struct AppState {
     pub current_theme: String,
     /// 应用设置（db/settings.json 持久化；编辑入口在「工具 → 设置」）
     pub settings: crate::store::Settings,
+    /// 软件 ID 清单（FTP 后台线程每小时拉取；状态栏「软件ID」按钮菜单）
+    pub software_ids: std::collections::BTreeMap<String, Vec<String>>,
     /// 最近一次截图回包拼出的 URL（状态栏「截图」按钮的 tooltip 与打开目标）
     pub screen_url: Option<String>,
 
@@ -148,6 +150,7 @@ impl AppState {
             auto_result_subs: Vec::new(),
             current_theme: String::new(),
             settings: crate::store::Settings::default(),
+            software_ids: std::collections::BTreeMap::new(),
             screen_url: None,
             draft: None,
         }

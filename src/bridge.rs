@@ -27,6 +27,8 @@ pub enum MqttEvent {
     Disconnected,
     Message { topic: String, payload: String },
     ThreadDead,
+    /// 软件 ID 清单（FTP 后台线程每小时推送；复用同一事件通道）
+    SoftwareIds(std::collections::BTreeMap<String, Vec<String>>),
 }
 
 #[derive(Clone)]

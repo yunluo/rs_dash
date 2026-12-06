@@ -80,6 +80,13 @@ pub struct Settings {
     pub keepalive: u64,
     /// 截图回包拼接的基础 URL（留空则不生成截图链接）
     pub screen_base_url: String,
+    /// 软件 ID 清单的 FTP 服务器
+    pub ftp_host: String,
+    /// FTP 上软件清单的根路径（其下按厂别分子目录）
+    pub ftp_base_path: String,
+    pub ftp_user: String,
+    /// FTP 密码（原版为 base64 硬编码；此处存明文，db/ 不入库）
+    pub ftp_pass: String,
 }
 
 impl Default for Settings {
@@ -89,6 +96,11 @@ impl Default for Settings {
             port: 1883,
             keepalive: 60,
             screen_base_url: "http://10.89.48.101:8080".to_string(),
+            ftp_host: "10.89.48.101".to_string(),
+            ftp_base_path: "/pypi/log".to_string(),
+            ftp_user: "nidecuser".to_string(),
+            // 原版 myevent.py 硬编码 base64 "YXZhcnk4OCE=" 的解码值
+            ftp_pass: "Avary88!".to_string(),
         }
     }
 }
@@ -209,6 +221,10 @@ mod tests {
             port: 1884,
             keepalive: 120,
             screen_base_url: "http://10.1.1.1:9999".into(),
+            ftp_host: "10.2.2.2".into(),
+            ftp_base_path: "/pypi/log".into(),
+            ftp_user: "u1".into(),
+            ftp_pass: "p1".into(),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);

@@ -29,6 +29,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 rand = "0.9"
 anyhow = "1"
+# 软件ID清单 FTP 拉取（状态栏「软件ID」按钮）：default=[] 即纯 FTP 不带 TLS，
+# 避免把已裁掉的 TLS 栈又拉回来
+suppaftp = { version = "13.1", default-features = false }
 
 [build-dependencies]
 # 把 assets/app.ico 嵌入 exe 资源（build.rs，仅 Windows 目标）
