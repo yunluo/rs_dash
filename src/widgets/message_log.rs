@@ -221,6 +221,8 @@ impl Render for MessageLogView {
             }
 
             // 计数/起点（高亮模式用）
+            // 必须与渲染同一份文本：json_fmt 开启时按 pretty 后的文本计数，
+            // 否则「x/y 个匹配」与画面高亮块数错位（渲染在下方同样做 pretty）
             let counts: Rc<Vec<usize>>;
             let starts: Rc<Vec<usize>>;
             let mut total_matches = 0usize;
@@ -229,7 +231,12 @@ impl Render for MessageLogView {
                 let mut st = Vec::with_capacity(visible.len());
                 for &ei in &visible {
                     st.push(total_matches);
-                    let n = find_ranges(&s.entries[ei].payload, &ql).len();
+                    let source = if self.json_fmt {
+                        pretty_json(&s.entries[ei].payload)
+                    } else {
+                        s.entries[ei].payload.clone()
+                    };
+                    let n = find_ranges(&source, &ql).len();
                     c.push(n);
                     total_matches += n;
                 }

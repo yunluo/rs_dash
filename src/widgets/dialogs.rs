@@ -115,6 +115,8 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                 {
                     log::warn!("保存设置失败: {e}");
                 }
+                // FTP 配置可能改了：让后台线程跳过剩余休眠、立即重拉
+                crate::software::request_refetch();
                 true
             })
         };
@@ -225,16 +227,27 @@ pub fn open_connect_dialog(
                 if host.is_empty() {
                     return false;
                 }
-                let params = ConnParams {
-                    host,
-                    port: port_v.read(cx).value().trim().parse().unwrap_or(1883),
-                    keepalive: keepalive_v.read(cx).value().trim().parse().unwrap_or(60),
-                    client_id: client_id_v.read(cx).value().trim().to_string(),
-                    username: Some(username_v.read(cx).value().trim().to_string())
-                        .filter(|s| !s.is_empty()),
-                    password: Some(password_v.read(cx).value().to_string())
-                        .filter(|s| !s.is_empty()),
-                };
+                                let params = ConnParams {
+                                    host,
+                                    port: match port_v.read(cx).value().trim().parse::<u16>() {
+                                        Ok(p) if p > 0 => p,
+                                        _ => return false, // 非法端口不关窗（与设置对话框一致）
+                                    },
+                                    keepalive: match keepalive_v
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<u64>()
+                                    {
+                                        Ok(k) if k >= 10 => k,
+                                        _ => return false, // 心跳至少 10 秒
+                                    },
+                                    client_id: client_id_v.read(cx).value().trim().to_string(),
+                                    username: Some(username_v.read(cx).value().trim().to_string())
+                                        .filter(|s| !s.is_empty()),
+                                    password: Some(password_v.read(cx).value().to_string())
+                                        .filter(|s| !s.is_empty()),
+                                };
                 state_ok.update(cx, |s, cx| {
                     s.last_conn = Some(params.clone());
                     s.conn = ConnState::Connecting;
@@ -393,6 +406,9 @@ pub fn open_subscribe_dialog(
                                                     s.stats_subs =
                                                         s.subscriptions.len() as u64;
                                                 }
+                                                // 手动订阅优先于自动订阅：从 LRU 记录移除，
+                                                // 之后自动订阅淘汰不会退订这条手动订阅
+                                                s.auto_result_subs.retain(|x| *x != t);
                                                 cx.notify();
                                             });
                                             topic.update(cx, |input, cx| {

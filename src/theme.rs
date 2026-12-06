@@ -303,11 +303,9 @@ fn apply_palette(def: &Palette, cx: &mut App) {
 
 // —— 搜索高亮/日志方向色（组件引用的派生色，随主题走）——
 
-/// 搜索高亮背景（主题黄）
+/// 搜索高亮背景（当前主题的黄色）
 pub fn highlight_bg() -> u32 {
-    by_name(current())  // 占位，见下
-        .map(|t| t.yellow)
-        .unwrap_or(0xF1FA8C)
+    by_name(current()).map(|t| t.yellow).unwrap_or(0xF1FA8C)
 }
 
 /// 当前匹配高亮背景（主题橙）

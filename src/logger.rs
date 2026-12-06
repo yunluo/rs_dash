@@ -18,7 +18,11 @@ struct DualLogger {
 }
 
 impl DualLogger {
-    /// 跨零点时切换到新一天的日志文件（尽力而为：失败则继续写旧文件）
+    /// 跨零点时切换到新一天的日志文件（尽力而为：失败则继续写旧文件）。
+    ///
+    /// 注意：调用方持有 `inner` 锁，这里**不能**用 `log::warn!`（会重入
+    /// `DualLogger::log` 对同一把非重入 Mutex 二次 lock，永久死锁），
+    /// 错误只写 stderr。
     fn ensure_day(&self, guard: &mut LogFile, today: &str) {
         if guard.day == today {
             return;
@@ -32,7 +36,11 @@ impl DualLogger {
                 guard.file = f;
                 guard.day = today.to_string();
             }
-            Err(e) => log::warn!("切换日志文件失败，继续写 {}: {e}", guard.day),
+            Err(e) => {
+                let _ = std::io::stderr().write_all(
+                    format!("切换日志文件失败，继续写 {}: {e}\n", guard.day).as_bytes(),
+                );
+            }
         }
     }
 }

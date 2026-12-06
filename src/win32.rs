@@ -3,18 +3,24 @@
 //! 应用是 GUI 子系统（见 `main.rs` 的 `windows_subsystem`），没有控制台，
 //! 启动阶段的失败（已有实例、目录初始化失败、日志初始化失败）必须靠弹框才能被用户看到。
 
-/// 用系统默认关联程序打开 URL（浏览器）。
+/// 用系统默认关联程序打开 http(s) URL（浏览器）。
 ///
-/// 失败时静默返回（状态栏「截图」按钮打开截图链接用）。
+/// 非 http(s) 链接拒绝打开（URL 由 MQTT payload 拼接而来，属外部输入）；
+/// ShellExecuteW 失败（返回值 ≤31）记 warn 日志但不 panic。
 pub fn open_url(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        log::warn!("open_url 拒绝非 http(s) 链接: {url}");
+        return;
+    }
 
     let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: verb/target 都指向以 NUL 结尾、调用期间存活的 UTF-16 缓冲区；
     // 其余参数为 null（无所有者窗口、无参数、无工作目录）。
-    unsafe {
+    let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             verb.as_ptr(),
@@ -22,7 +28,12 @@ pub fn open_url(url: &str) {
             std::ptr::null(),
             std::ptr::null(),
             SW_SHOWNORMAL,
-        );
+        )
+    };
+    // ShellExecuteW 的返回值 ≤ 31 表示失败（SE 错误码），留日志便于现场排查
+    let code = result as usize;
+    if code <= 31 {
+        log::warn!("打开 URL 失败（ShellExecuteW 错误码 {code}）: {url}");
     }
 }
 
