@@ -28,6 +28,10 @@ windows-sys = { version = "0.61", features = [
 rand = "0.9"
 anyhow = "1"
 
+[build-dependencies]
+# 把 assets/app.ico 嵌入 exe 资源（build.rs，仅 Windows 目标）
+winresource = "0.1"
+
 [profile.release]
 lto = "thin"
 strip = true

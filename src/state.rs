@@ -79,6 +79,8 @@ pub struct AppState {
     /// 自动订阅的 `{topic}/result`（最旧在前）；与手动订阅分开记录，
     /// LRU 淘汰时只退订自己加的，不动用户手动订阅的主题。
     pub auto_result_subs: Vec<String>,
+    /// 当前主题名（持久化在 db/theme.json；切换入口在「程式 → 主题」）
+    pub current_theme: String,
 
     pub draft: Option<DraftFill>,
 }
@@ -113,6 +115,7 @@ impl AppState {
             subscribe_result,
             subscriptions: Vec::new(),
             auto_result_subs: Vec::new(),
+            current_theme: String::new(),
             draft: None,
         }
     }

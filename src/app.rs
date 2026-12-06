@@ -64,6 +64,7 @@ impl RootView {
         let conn_mqtt = self.mqtt.clone();
         let sub_state = self.state.clone();
         let sub_mqtt = self.mqtt.clone();
+        let theme_state = self.state.clone();
 
         h_flex()
             .w_full()
@@ -77,10 +78,38 @@ impl RootView {
                 Button::new("menu-app")
                     .ghost()
                     .label("程式")
-                    .dropdown_menu(|menu, _, _| {
+                    .dropdown_menu(move |menu, window, cx| {
+                        let theme_state = theme_state.clone();
                         menu.item(PopupMenuItem::new("关于软件").on_click(|_, window, cx| {
                             crate::widgets::dialogs::open_about_dialog(window, cx);
-                        }))
+                        }))                        .separator()
+                        // 主题子菜单：点击即时切换（Theme::update 刷新全部窗口）并落盘
+                        .submenu("主题", window, cx, move |m2, _window, cx| {
+                            let current = theme_state.read(cx).current_theme.clone();
+                            let mut m2 = m2;
+                            for name in crate::theme::theme_names() {
+                                let state_t = theme_state.clone();
+                                let label = if name == current {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.to_string()
+                                };
+                                m2 = m2.item(
+                                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                        let applied = crate::theme::apply_named(name, cx);
+                                        state_t.update(cx, |s, cx| {
+                                            s.current_theme = applied.to_string();
+                                            cx.notify();
+                                        });
+                                        let _ = crate::store::save_theme_name(
+                                            std::path::Path::new("db/theme.json"),
+                                            applied,
+                                        );
+                                    }),
+                                );
+                            }
+                            m2
+                        })
                         .separator()
                         .item(PopupMenuItem::new("退出软件").on_click(|_, _, cx| {
                             cx.quit();

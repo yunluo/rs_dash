@@ -71,7 +71,10 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx| {
             init(cx);
-            theme::apply_dracula(cx);
+            // 主题：恢复上次选择（db/theme.json；缺省德拉库拉），即时生效
+            let saved_theme = store::load_theme_name(std::path::Path::new("db/theme.json"))
+                .unwrap_or_default();
+            let current_theme = theme::apply_named(&saved_theme, cx);
 
             // Ctrl+F：聚焦消息日志搜索框（全局动作 + 全局路由，焦点在任何面板都生效）
             // F11：切换全屏（标题栏也有「全屏」按钮）
@@ -116,6 +119,7 @@ fn main() {
                     sub_cfg.subscribe_result,
                 )
             });
+            app_state.update(cx, |s, _| s.current_theme = current_theme.to_string());
             let (req_tx, req_rx) = async_channel::unbounded::<MqttRequest>();
             // 保活：Sender 必须存活到进程退出，否则 worker 会立刻收到通道关闭并退出。
             // 由 RootView/StatusBar 持有该句柄。

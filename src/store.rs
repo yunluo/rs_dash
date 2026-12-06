@@ -74,6 +74,24 @@ pub fn dir_init() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 主题选择持久化：读 db/theme.json（缺失/损坏返回 None）
+pub fn load_theme_name(path: &Path) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(_) => None,
+    }
+}
+
+/// 主题选择持久化：写 db/theme.json
+pub fn save_theme_name(path: &Path, name: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string(name)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

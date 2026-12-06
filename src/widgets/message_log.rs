@@ -1,4 +1,5 @@
 use crate::state::{AppState, ConnState};
+use crate::theme;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -65,7 +66,7 @@ impl MessageLogView {
             filter_mode: true,
             nav_index: 0,
             autoscroll: true,
-            json_fmt: false,
+            json_fmt: true,
             font_size: 12.,
             list,
             last_sig: None,
@@ -295,11 +296,11 @@ impl Render for MessageLogView {
         } else {
             None
         };
-        let hl_bg = rgb(crate::theme::HIGHLIGHT_BG);
-        let hl_active = rgb(crate::theme::HIGHLIGHT_ACTIVE_BG);
-        let hl_fg = rgb(crate::theme::HIGHLIGHT_FG);
-        let sent_color = rgb(crate::theme::DIR_SENT);
-        let recv_color = rgb(crate::theme::DIR_RECV);
+        let hl_bg = rgb(theme::highlight_bg());
+        let hl_active = rgb(theme::highlight_active_bg());
+        let hl_fg = rgb(theme::highlight_fg());
+        let sent_color = rgb(theme::dir_sent());
+        let recv_color = rgb(theme::dir_recv());
         let muted = cx.theme().muted_foreground;
         let dim = cx.theme().colors.border;
         let fg = cx.theme().foreground;
