@@ -170,7 +170,12 @@ pub fn render(
             .bg(surface)
             .children(|ui| {
                 // 行 1：主题 + 历史 + 发布 + 清空
-                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                ui
+                    .row()
+                    .w_fill()
+                    .gap(8.0)
+                    .items_center()
+                    .children(|ui| {
                     ui.text("主题").text_color(muted);
                     // 主题框撑满整行（原版 gpui 的输入框就是撑满的），占位符也是「主题」
                     let topic_input = ui
@@ -228,7 +233,7 @@ pub fn render(
                         view.hist_idx = None;
                         view.hist_draft = None;
                     }
-                });
+                    });
                 // 行 2：历史按钮 + 载荷（行必须占满，否则载荷输入框的 w_fill 会塌成 0 宽）
                 ui.row().w_fill().gap(4.0).items_start().children(|ui| {
                     ui.column().gap(4.0).children(|ui| {

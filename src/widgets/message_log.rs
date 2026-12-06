@@ -572,8 +572,10 @@ pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) 
         None
     };
 
+    // 右侧栏可用宽度：工具栏按它封顶，避免把窗口右侧顶出去
+    let avail = ui.available_width();
     ui.column().w_fill().h_fill().children(|ui| {
-        render_toolbar(view, state, ui);
+        render_toolbar(view, state, avail, ui);
         ui.container(cpui::Style::row().w_fill().h_fill().bg(surface))
         .children(|ui| {
             if let Some(hint) = empty_hint {
@@ -600,19 +602,28 @@ pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) 
 }
 
 /// 工具栏：方向过滤、搜索、筛选/高亮、命中计数、自动滚动、JSON 格式化、字号、清空。
-fn render_toolbar(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) {
+fn render_toolbar(
+    view: &mut MessageLogView,
+    state: &mut AppState,
+    avail: f32,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let muted = t.muted_foreground;
     let mut query = view.query.clone();
     let focus = view.focus_search;
     view.focus_search = false;
 
-    ui.row()
+    ui
+        .row()
         .w_fill()
+        // 宽度上限：否则工具栏的内容宽度会把右侧栏撑宽，窗口右边的按钮被顶出去
+        .max_w(avail)
         .px(8.0)
         .py(4.0)
         .gap(8.0)
         .items_center()
+        .flex_wrap()
         .bg(t.muted)
         .children(|ui| {
             for (label, d) in [
@@ -630,7 +641,7 @@ fn render_toolbar(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'
             let input = ui
                 .text_input(&mut query)
                 .small()
-                .w(220.0)
+                .w(190.0)
                 .icon(cpui::IconName::Search)
                 .placeholder("筛选 Payload…");
             let input = if focus { input.autofocus() } else { input };
