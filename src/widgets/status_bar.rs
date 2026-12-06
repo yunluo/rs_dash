@@ -4,7 +4,7 @@ use crate::version::APP_VERSION;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{h_flex, ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::{h_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
 
 /// 群组内设备数超过该阈值时，显示名去掉「群组_」前缀（对齐 mqtt_dash）
@@ -112,8 +112,10 @@ impl Render for StatusBarView {
             )
             .child(
                 // 软件 ID 清单（FTP 每小时拉取）：厂别子菜单 → 点击复制软件 ID（对齐 mqtt_dash）
+                // xsmall：默认按钮高 32px 会超出 28px 状态栏，悬浮色块溢出
                 Button::new("btn-software")
                     .ghost()
+                    .xsmall()
                     .label(if software_total == 0 {
                         "软件ID".to_string()
                     } else {
@@ -160,6 +162,7 @@ impl Render for StatusBarView {
             .child(
                 Button::new("btn-discovery")
                     .ghost()
+                    .xsmall()
                     .label(if discovery_count == 0 {
                         "主题".to_string()
                     } else {
@@ -301,6 +304,7 @@ impl Render for StatusBarView {
             .child(
                 Button::new("btn-favorites")
                     .ghost()
+                    .xsmall()
                     .label(format!("常用({fav_count})"))
                     // 对齐 mqtt_dash：原版该按钮带此 tooltip
                     .tooltip("点击查看常用命令")
@@ -341,6 +345,7 @@ impl Render for StatusBarView {
             .child(
                 Button::new("btn-screen")
                     .ghost()
+                    .xsmall()
                     .label("截图")
                     .tooltip(screen_tooltip)
                     .on_click({
