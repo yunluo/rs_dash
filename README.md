@@ -1,6 +1,6 @@
 # rs_dash
 
-mqtt_dash 的 Rust 重写版：MQTT 运维面板（gpui-kit 桌面应用，Windows 10/11）。
+mqtt_dash 的 Rust 重写版：MQTT 运维面板（cpui 桌面应用，Windows 10/11，CPU 渲染）。
 
 ## 功能
 
@@ -12,17 +12,25 @@ mqtt_dash 的 Rust 重写版：MQTT 运维面板（gpui-kit 桌面应用，Windo
 - 主题发现：py_agent + rs_agent 双兼容三级菜单（厂别 → 群组 → 设备，点击复制主题并填充发布栏）
 - 状态栏：连接指示灯、时长、速率、订阅/消息/发送计数、主题/常用菜单
 - `delete_file` 防误删：参数对话框与发布前双重拦截（受保护目录本身）
-- 暗色主题、单实例、Ctrl+F 聚焦日志搜索框
+- 9 套主题（含 4 暗 5 亮，方角）、单实例、Ctrl+F 聚焦日志搜索框
 
 ## 构建
 
-工具链：`stable-x86_64-pc-windows-msvc`（gpui-kit 强制 MSVC）+ VS 2022 Build Tools (C++)。
+工具链：`stable-x86_64-pc-windows-msvc`（cpui/winit 需 MSVC）+ VS 2022 Build Tools (C++)。
 crates 镜像走 rsproxy.cn（见 `.cargo/config.toml`，同时启用 `+crt-static`）。
 
 ```powershell
-cargo build --release   # target/x86_64-pc-windows-msvc/release/rs_dash.exe（静态 CRT，免 VC++ Redist）
-cargo test              # 单元测试
+cargo build --release        # 默认档：5.9 MB，worker 线程 panic 仍能优雅提示
+cargo build --profile release-min   # 最小档：4.4 MB（opt-level=z + panic=abort）
+cargo test                   # 单元测试
 ```
+
+体积档位说明：
+
+| 档位 | 体积 | 代价 |
+|---|---|---|
+| `release`（默认，fat LTO + opt-level=s） | ≈5.9 MB | 无 |
+| `release-min`（+ opt-level=z + panic=abort） | ≈4.4 MB | 渲染 CPU 约 +15%；worker 线程 panic 直接退出进程（不再弹框） |
 
 ## 运行
 
@@ -41,14 +49,18 @@ cargo test              # 单元测试
 
 ```
 src/
-  main.rs          应用装配：事件泵、1s 定时器、Ctrl+F 动作、启动订阅恢复
-  app.rs           RootView（菜单栏 + 左命令面板 + 日志 + 发布栏 + 状态栏）
+  main.rs          应用装配：cpui 启动、事件桥、主题/字体、启动订阅恢复
+  app.rs           RootApp（即时模式：标题栏 + 菜单栏 + 左命令面板 + 日志 + 发布栏 + 状态栏）
+  theme.rs         9 套调色板 → cpui Theme 映射
   bridge.rs        MqttHandle/MqttEvent/MqttRequest（async-channel 桥）
   mqtt_worker.rs   独立 std 线程：内部 current-thread tokio + rumqttc
   state.rs         AppState（日志、统计、命令、订阅、草稿）
   commands.rs      31 条内置命令、参数解析/序列化、防误删判定
   discovery.rs     py/rs 双形态 hello 响应解析 + 发现树
-  widgets/         status_bar / message_log / publish_bar / command_panel / dialogs
+  widgets/         status_bar / message_log / publish_bar / command_panel / dialogs / topic_search
+examples/cpui_probe.rs        GUI 探针（cpui 能力验证）
+tests/cpui_dialog_input.rs    对话框输入框的无头回归测试
+docs/cpui-界面设计核对.md      与原 gpui 版的界面逐项核对
 docs/superpowers/  设计文档与实施计划（含每步执行修正记录）
 ```
 
