@@ -54,25 +54,22 @@ winresource = "0.1"
 # unsafe 块必须带 SAFETY 注释（当前 2 处均已合规，防止将来新增时漏写）
 undocumented_unsafe_blocks = "warn"
 
-# 默认发布档：行为与原来一致（worker 线程 panic 仍能被 catch_unwind 转成
-# ThreadDead 事件弹框提示），体积靠 fat LTO + opt-level=s 收。
+# 默认发布档：体积最小（约 4.4 MB）。
+# opt-level=z 比 "s" 再小一截；panic="abort" 让未捕获的 panic 直接终止进程，
+# 省掉展开/回滚用的展开表。
+# ⚠ 副作用：mqtt_worker 里 catch_unwind 失效——worker 线程 panic 时进程直接退出，
+#    不再弹「MQTT 线程已停止」提示框。
 [profile.release]
-# fat LTO 比 thin LTO 再小约 4%
 lto = "fat"
 strip = true
 codegen-units = 1
-# 按体积优化代码生成（GUI 热路径影响可忽略；比默认 opt-level=3 小一截）
-opt-level = "s"
-# 注意不要加 panic = "abort"：mqtt_worker 依赖 catch_unwind 把 worker 线程
-# 的 panic 转成 ThreadDead 事件，abort 会让整个进程直接死掉。
-
-# 最小体积档：panic 直接中止（worker panic 不再弹框，整进程退出），
-# 换约 16% 体积。只在分发不介意异常直接退出的场景用：
-#   cargo build --profile release-min
-[profile.release-min]
-inherits = "release"
 opt-level = "z"
 panic = "abort"
-lto = "fat"
-codegen-units = 1
-strip = true
+
+# 稳妥档：保留 worker 线程 panic 的优雅处理（catch_unwind → ThreadDead 弹框），
+# 体积约 5.9 MB：
+#   cargo build --profile release-safe
+[profile.release-safe]
+inherits = "release"
+opt-level = "s"
+panic = "unwind"

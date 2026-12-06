@@ -20,17 +20,17 @@ mqtt_dash 的 Rust 重写版：MQTT 运维面板（cpui 桌面应用，Windows 1
 crates 镜像走 rsproxy.cn（见 `.cargo/config.toml`，同时启用 `+crt-static`）。
 
 ```powershell
-cargo build --release        # 默认档：5.9 MB，worker 线程 panic 仍能优雅提示
-cargo build --profile release-min   # 最小档：4.4 MB（opt-level=z + panic=abort）
-cargo test                   # 单元测试
+cargo build --release               # 默认档：4.4 MB（体积最小）
+cargo build --profile release-safe  # 稳妥档：5.9 MB，worker 线程 panic 仍能优雅提示
+cargo test                          # 单元测试
 ```
 
 体积档位说明：
 
-| 档位 | 体积 | 代价 |
+| 档位 | 体积 | 说明 |
 |---|---|---|
-| `release`（默认，fat LTO + opt-level=s） | ≈5.9 MB | 无 |
-| `release-min`（+ opt-level=z + panic=abort） | ≈4.4 MB | 渲染 CPU 约 +15%；worker 线程 panic 直接退出进程（不再弹框） |
+| `release`（默认，fat LTO + opt-level=z + panic=abort） | ≈4.4 MB | 渲染 CPU 约 +15%；**worker 线程 panic 直接退出进程**，不再弹「MQTT 线程已停止」 |
+| `release-safe`（fat LTO + opt-level=s，panic 展开） | ≈5.9 MB | 行为与旧版一致：worker panic 会被 `catch_unwind` 转成提示框 |
 
 ## 运行
 
