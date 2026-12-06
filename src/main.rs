@@ -27,12 +27,17 @@ use state::{AppState, ConnState};
 use std::io::Write as _;
 use std::time::Duration;
 
-gpui_kit::actions!(rs_dash, [FocusSearch, ToggleFullscreen]);
+gpui_kit::actions!(rs_dash, [FocusSearch, ToggleFullscreen, OpenTopicSearch]);
 
 /// Ctrl+F 的聚焦目标（由 MessageLogView 注册）
 pub struct SearchTarget(pub Option<gpui::Entity<gpui_kit::component::input::InputState>>);
 
 impl gpui::Global for SearchTarget {}
+
+/// Ctrl+Shift+F 主题搜索对话框的状态目标（app_state 建好后注册）
+pub struct TopicSearchTarget(pub gpui::Entity<AppState>);
+
+impl gpui::Global for TopicSearchTarget {}
 
 /// 启动阶段的致命失败：弹框告知用户 + 尽力写 stderr + 退出。
 ///
@@ -81,9 +86,11 @@ fn main() {
 
             // Ctrl+F：聚焦消息日志搜索框（全局动作 + 全局路由，焦点在任何面板都生效）
             // F11：切换全屏（标题栏也有「全屏」按钮）
+            // Ctrl+Shift+F：主题搜索对话框（工具菜单 / 状态栏「主题」菜单同入口）
             cx.bind_keys([
                 KeyBinding::new("ctrl-f", FocusSearch, None),
                 KeyBinding::new("f11", ToggleFullscreen, None),
+                KeyBinding::new("ctrl-shift-f", OpenTopicSearch, None),
             ]);
             cx.on_action(|_: &ToggleFullscreen, cx| {
                 // 动作派发发生在窗口更新栈内，直接 handle.update 会失败（同 FocusSearch 的坑）
@@ -114,6 +121,25 @@ fn main() {
                 });
             });
 
+            cx.on_action(|_: &OpenTopicSearch, cx| {
+                let Some(state) = cx.try_global::<TopicSearchTarget>().map(|g| g.0.clone()) else {
+                    return;
+                };
+                // 动作派发发生在窗口更新栈内，开对话框推迟到本轮 effect 末尾（同 ToggleFullscreen）
+                cx.defer(move |cx| {
+                    let Some(handle) = cx.active_window() else {
+                        return;
+                    };
+                    let _ = handle.update(cx, |_, window, cx| {
+                        // 已有对话框（含搜索框自身）打开时忽略重复快捷键，避免叠层
+                        if window.has_active_dialog(cx) {
+                            return;
+                        }
+                        widgets::topic_search::open_topic_search_dialog(window, cx, state.clone());
+                    });
+                });
+            });
+
             let app_state = cx.new(|_| {
                 AppState::new(
                     cmd_list,
@@ -127,6 +153,8 @@ fn main() {
                 // 恢复应用设置（缺省值 = 原硬编码地址）
                 s.settings = settings;
             });
+            // 主题搜索（Ctrl+Shift+F）需要 app_state，注册到全局供动作路由取用
+            cx.set_global(TopicSearchTarget(app_state.clone()));
             let (req_tx, req_rx) = async_channel::unbounded::<MqttRequest>();
             // 保活：Sender 必须存活到进程退出，否则 worker 会立刻收到通道关闭并退出。
             // 由 RootView/StatusBar 持有该句柄。

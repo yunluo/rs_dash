@@ -191,12 +191,29 @@ impl Render for StatusBarView {
                                     })
                                     .collect()
                             };
+                            // 首项「搜索主题…」：无数据时置灰（对齐 mqtt_dash 的 setEnabled(total > 0)）
+                            let state_ts = state.clone();
+                            let mut menu = menu
+                                .accessibility_label("主题发现")
+                                .item(
+                                    PopupMenuItem::new("搜索主题…")
+                                        .disabled(tree.is_empty())
+                                        .on_click(move |_, window, cx| {
+                                            crate::widgets::topic_search::
+                                                open_topic_search_dialog(
+                                                    window, cx, state_ts.clone(),
+                                                );
+                                        }),
+                                )
+                                .separator();
                             if tree.is_empty() {
+                                // 对齐原版：空态项灰显（main_window.py 的 setEnabled(False)）
                                 return menu.item(
-                                    PopupMenuItem::new("（无数据）").on_click(|_, _, _| {}),
+                                    PopupMenuItem::new("（无数据）")
+                                        .disabled(true)
+                                        .on_click(|_, _, _| {}),
                                 );
                             }
-                            let mut menu = menu.accessibility_label("主题发现");
                             for (factory, groups) in tree {
                                 let state = state.clone();
                                 let factory_label = factory.clone();

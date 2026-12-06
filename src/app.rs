@@ -167,11 +167,23 @@ impl RootView {
                     .dropdown_menu({
                         let mqtt = self.mqtt.clone();
                         let settings_state = self.state.clone();
+                        let search_state = self.state.clone();
                         move |menu, _, _| {
                             menu.item(PopupMenuItem::new("主题发现").on_click({
                                 let mqtt = mqtt.clone();
                                 move |_, _, _| mqtt.rediscover()
                             }))
+                            .item(
+                                PopupMenuItem::new("搜索主题").on_click({
+                                    let search_state = search_state.clone();
+                                    move |_, window, cx| {
+                                        crate::widgets::topic_search::
+                                            open_topic_search_dialog(
+                                                window, cx, search_state.clone(),
+                                            );
+                                    }
+                                }),
+                            )
                             .item(
                                 PopupMenuItem::new("全屏显示")
                                     .on_click(|_, window, _| window.toggle_fullscreen()),
