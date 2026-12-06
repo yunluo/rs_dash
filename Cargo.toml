@@ -32,6 +32,12 @@ anyhow = "1"
 # 软件ID清单 FTP 拉取（状态栏「软件ID」按钮）：default=[] 即纯 FTP 不带 TLS，
 # 避免把已裁掉的 TLS 栈又拉回来
 suppaftp = { version = "13.1", default-features = false }
+# 软件 ID 清单 S3 拉取（s3.rs）：私有内网 MinIO 等 S3 兼容存储，path-style + 纯
+# HTTP，default-features=false 关掉 TLS，与内网明文 MQTT/FTP 同策略（不引入 TLS 栈）
+ureq = { version = "2", default-features = false }
+# SigV4 签名（RustCrypto 系，纯 Rust 无 C 依赖，只用于 s3.rs）
+hmac = "0.12"
+sha2 = "0.10"
 
 [build-dependencies]
 # 把 assets/app.ico 嵌入 exe 资源（build.rs，仅 Windows 目标）

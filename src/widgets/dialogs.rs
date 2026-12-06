@@ -31,10 +31,85 @@ fn field(label: &'static str, input: &gpui::Entity<InputState>) -> impl IntoElem
         .child(div().flex_1().min_w_0().child(Input::new(input).small()))
 }
 
+/// 软件 ID 清单来源切换行：两个小按钮做 segmented toggle（选中态 primary）。
+/// 点击只置 Cell 并 refresh——对话框 builder 闭包每帧重调，下一帧即换字段组。
+fn source_row(cell: Rc<Cell<&'static str>>) -> impl IntoElement {
+    let current = cell.get();
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .w(px(88.))
+                .child(Label::new("来源").id("field-label-来源")),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .child(source_button("btn-src-ftp", "FTP", "ftp", current, cell.clone()))
+                .child(source_button("btn-src-s3", "S3", "s3", current, cell)),
+        )
+}
+
+fn source_button(
+    id: &'static str,
+    label: &'static str,
+    value: &'static str,
+    current: &'static str,
+    cell: Rc<Cell<&'static str>>,
+) -> impl IntoElement {
+    let btn = Button::new(id).label(label).xsmall();
+    let btn = if value == current { btn.primary() } else { btn.ghost() };
+    btn.on_click(move |_, window, _| {
+        cell.set(value);
+        window.refresh();
+    })
+}
+
+/// 按当前来源渲染 FTP 或 S3 字段组（另一组的 Entity 保持原值，保存时一并写回）
+fn listing_fields(
+    source: &'static str,
+    ftp: [&gpui::Entity<InputState>; 4],
+    s3: [&gpui::Entity<InputState>; 5],
+) -> Vec<AnyElement> {
+    if source == "s3" {
+        let [endpoint, bucket, prefix, ak, sk] = s3;
+        vec![
+            field("S3地址", endpoint).into_any_element(),
+            field("桶", bucket).into_any_element(),
+            field("S3路径", prefix).into_any_element(),
+            field("AK", ak).into_any_element(),
+            field("SK", sk).into_any_element(),
+        ]
+    } else {
+        let [host, path, user, pass] = ftp;
+        vec![
+            field("FTP地址", host).into_any_element(),
+            field("FTP路径", path).into_any_element(),
+            field("FTP用户", user).into_any_element(),
+            field("FTP密码", pass).into_any_element(),
+        ]
+    }
+}
+
 /// 设置对话框：录入原硬编码的地址类配置，存 db/settings.json。
 /// 回车（on_ok）= 保存；校验不过不关窗。
 pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Entity<AppState>) {
-    let (host_s, port_s, keepalive_s, screen_s, ftp_host_s, ftp_path_s, ftp_user_s, ftp_pass_s) = {
+    let (
+        host_s,
+        port_s,
+        keepalive_s,
+        screen_s,
+        ftp_host_s,
+        ftp_path_s,
+        ftp_user_s,
+        ftp_pass_s,
+        s3_endpoint_s,
+        s3_bucket_s,
+        s3_prefix_s,
+        s3_ak_s,
+        s3_sk_s,
+    ) = {
         let s = state.read(cx);
         (
             s.settings.host.clone(),
@@ -45,6 +120,11 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
             s.settings.ftp_base_path.clone(),
             s.settings.ftp_user.clone(),
             s.settings.ftp_pass.clone(),
+            s.settings.s3_endpoint.clone(),
+            s.settings.s3_bucket.clone(),
+            s.settings.s3_prefix.clone(),
+            s.settings.s3_ak.clone(),
+            s.settings.s3_sk.clone(),
         )
     };
 
@@ -60,6 +140,34 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
             .default_value(ftp_pass_s)
             .masked(true)
     });
+    let s3_endpoint = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("如 http://10.0.0.1:9000")
+            .default_value(s3_endpoint_s)
+    });
+    let s3_bucket = cx.new(|cx| InputState::new(window, cx).default_value(s3_bucket_s));
+    let s3_prefix = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("如 pypi/log")
+            .default_value(s3_prefix_s)
+    });
+    let s3_ak = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("留空 = 匿名访问")
+            .default_value(s3_ak_s)
+    });
+    let s3_sk = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(s3_sk_s)
+            .masked(true)
+    });
+
+    // 清单来源切换：对话框 builder 每帧重调，Cell 即时生效；
+    // 旧 settings.json 无此字段（空值）时默认 FTP
+    let ids_source = Rc::new(Cell::new(match state.read(cx).settings.ids_source.as_str() {
+        "s3" => "s3",
+        _ => "ftp",
+    }));
 
     let first_focus = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -77,6 +185,12 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
             let ftp_path_v = ftp_path.clone();
             let ftp_user_v = ftp_user.clone();
             let ftp_pass_v = ftp_pass.clone();
+            let s3_endpoint_v = s3_endpoint.clone();
+            let s3_bucket_v = s3_bucket.clone();
+            let s3_prefix_v = s3_prefix.clone();
+            let s3_ak_v = s3_ak.clone();
+            let s3_sk_v = s3_sk.clone();
+            let src_cell = ids_source.clone();
             let state_ok = state.clone();
             Rc::new(move |_window, cx| {
                 let host = host_v.read(cx).value().trim().to_string();
@@ -93,12 +207,24 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                 };
                 let screen_base_url = screen_v.read(cx).value().trim().to_string();
                 let ftp_host = ftp_host_v.read(cx).value().trim().to_string();
-                if ftp_host.is_empty() {
-                    return false;
-                }
                 let ftp_base_path = ftp_path_v.read(cx).value().trim().to_string();
                 let ftp_user = ftp_user_v.read(cx).value().trim().to_string();
                 let ftp_pass = ftp_pass_v.read(cx).value().to_string();
+                let s3_endpoint = s3_endpoint_v.read(cx).value().trim().to_string();
+                let s3_bucket = s3_bucket_v.read(cx).value().trim().to_string();
+                let s3_prefix = s3_prefix_v.read(cx).value().trim().to_string();
+                let s3_ak = s3_ak_v.read(cx).value().trim().to_string();
+                let s3_sk = s3_sk_v.read(cx).value().to_string();
+                let ids_source = src_cell.get();
+                // 校验跟随来源：当前来源的服务器字段必填（另一组隐藏字段的
+                // Entity 保持打开对话框时的原值，写回无副作用）
+                if ids_source == "s3" {
+                    if s3_endpoint.is_empty() || s3_bucket.is_empty() {
+                        return false;
+                    }
+                } else if ftp_host.is_empty() {
+                    return false;
+                }
                 state_ok.update(cx, |s, cx| {
                     s.settings.host = host;
                     s.settings.port = port;
@@ -108,6 +234,12 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                     s.settings.ftp_base_path = ftp_base_path;
                     s.settings.ftp_user = ftp_user;
                     s.settings.ftp_pass = ftp_pass;
+                    s.settings.ids_source = ids_source.to_string();
+                    s.settings.s3_endpoint = s3_endpoint;
+                    s.settings.s3_bucket = s3_bucket;
+                    s.settings.s3_prefix = s3_prefix;
+                    s.settings.s3_ak = s3_ak;
+                    s.settings.s3_sk = s3_sk;
                     cx.notify();
                 });
                 if let Err(e) =
@@ -115,7 +247,7 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                 {
                     log::warn!("保存设置失败: {e}");
                 }
-                // FTP 配置可能改了：让后台线程跳过剩余休眠、立即重拉
+                // 清单配置可能改了：让后台线程跳过剩余休眠、立即重拉
                 crate::software::request_refetch();
                 true
             })
@@ -131,11 +263,13 @@ pub fn open_settings_dialog(window: &mut Window, cx: &mut App, state: gpui::Enti
                     .child(field("端口", &port))
                     .child(field("心跳(秒)", &keepalive))
                     .child(field("截图URL", &screen))
-                    .child(Label::new("软件 ID 清单（FTP）").text_size(px(12.)))
-                    .child(field("FTP地址", &ftp_host))
-                    .child(field("FTP路径", &ftp_path))
-                    .child(field("FTP用户", &ftp_user))
-                    .child(field("FTP密码", &ftp_pass)),
+                    .child(Label::new("软件 ID 清单").text_size(px(12.)))
+                    .child(source_row(ids_source.clone()))
+                    .children(listing_fields(
+                        ids_source.get(),
+                        [&ftp_host, &ftp_path, &ftp_user, &ftp_pass],
+                        [&s3_endpoint, &s3_bucket, &s3_prefix, &s3_ak, &s3_sk],
+                    )),
             )
             .footer(
                 DialogFooter::new()

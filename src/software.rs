@@ -1,8 +1,10 @@
-//! 软件 ID 清单：后台线程每小时从 FTP 拉取（对齐 mqtt_dash `_fetch_ftp_ids`
+//! 软件 ID 清单：后台线程每小时拉取（对齐 mqtt_dash `_fetch_ftp_ids`
 //! + 3600000ms QTimer）。
 //!
-//! FTP 配置在「工具 → 设置」录入（db/settings.json）；线程每轮从磁盘重读设置，
-//! 保存设置会通过 [`request_refetch`] 立即触发一次拉取，否则按周期执行。
+//! 来源由设置里的 `ids_source` 决定：`"ftp"`（默认）走 FTP `nlst`（本模块），
+//! `"s3"` 走 S3 `ListObjectsV2`（[`crate::s3`]，私有内网 MinIO 等，
+//! path-style 加纯 HTTP）。配置在「工具 → 设置」录入（db/settings.json）；
+//! 线程每轮从磁盘重读设置，保存设置会通过 [`request_refetch`] 立即触发拉取。
 
 use crate::bridge::MqttEvent;
 use crate::store::Settings;
@@ -13,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use suppaftp::FtpStream;
 
-/// 厂别清单（与发现模块同一套）
-const FACTORIES: [&str; 5] = ["ha01", "ha02", "ha03", "ha05", "rpcb"];
+/// 厂别清单（与发现模块同一套；S3 拉取也按此遍历）
+pub(crate) const FACTORIES: [&str; 5] = ["ha01", "ha02", "ha03", "ha05", "rpcb"];
 /// 拉取周期（原版 3600000ms）
 const FETCH_INTERVAL: Duration = Duration::from_secs(3600);
 /// FTP 连接/操作超时（原版 socket 级 timeout=30s，覆盖全部后续操作）
@@ -151,15 +153,21 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
 /// 每轮从磁盘重读 db/settings.json——设置保存后立即或最迟一个周期生效。
 pub fn spawn_fetch_thread(events: async_channel::Sender<MqttEvent>) {
     std::thread::Builder::new()
-        .name("ftp-ids".to_string())
+        .name("ids-fetch".to_string())
         .spawn(move || loop {
             let cfg = Settings::load(Path::new("db/settings.json"));
+            // 来源分派：s3 走 ListObjectsV2，其余（含空值）一律 FTP——
+            // 未知值回退 FTP 保证升级旧 settings.json 行为不变
+            let listing = match cfg.ids_source.as_str() {
+                "s3" => crate::s3::fetch_s3_ids(&cfg),
+                _ => fetch_ftp_ids(&cfg),
+            };
             // 网络类全失败（None）不推送：保留 UI 上最近一次有效清单；
             // 至少一个厂别成功则推送（含空表：服务器清单确实被清空了）
-            if let Some(map) = fetch_ftp_ids(&cfg) {
+            if let Some(map) = listing {
                 let _ = events.send_blocking(MqttEvent::SoftwareIds(map));
             }
             wait_interval();
         })
-        .expect("spawn ftp-ids thread");
+        .expect("spawn ids-fetch thread");
 }

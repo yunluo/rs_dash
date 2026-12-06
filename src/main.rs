@@ -10,6 +10,7 @@ mod discovery;
 mod echo_filter;
 mod logger;
 mod mqtt_worker;
+mod s3;
 mod single_instance;
 mod state;
 mod store;
