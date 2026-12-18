@@ -14,12 +14,13 @@ mqtt_dash 的 Rust 重写版：MQTT 运维面板（cpui 桌面应用，Windows 1
 - 发布栏：主题历史（20 条持久化）、payload 历史（内存 50 条，↑/↓ 浏览）、回声抑制；
   回车发布 / Ctrl+Enter 换行，空主题/空内容/未连接/delete_file 拦截均有提示
 - 导出数据：JSON / CSV（UTF-8 BOM，可直接用 Excel 打开），含收发方向字段
-- 主题发现：py_agent 三级菜单（厂别 → 群组 → 设备，点击复制主题并填充发布栏）；
+- 主题发现：py_agent 三级菜单（厂别 → 群组 → 设备，点击复制主题并填充发布栏，悬停显示完整主题）；
   自动 hello 响应与回显不进消息日志，重新探测先清空旧树，手动发 `cmd:hello` 可解除该厂别过滤
-- 状态栏：连接指示灯、时长、速率、订阅/消息/发送计数、主题/常用菜单
+- 状态栏：连接指示灯、时长、速率、订阅/消息/发送计数、主题/常用菜单（常用项悬停显示 payload 前 200 字符）
 - `delete_file` 防误删：参数对话框与发布前双重拦截（受保护目录本身）
 - 9 套主题（含 4 暗 5 亮，方角）、单实例、Ctrl+F 聚焦日志搜索框
 - 窗口状态持久化（`db/ui_state.json`）：位置/大小/最大化、日志字号、发布栏高度
+- 品牌标识：自绘标题栏与「关于软件」展示应用 Logo（内嵌 `assets/logo.png`，解码失败自动回退）
 
 ## 构建
 
@@ -27,8 +28,8 @@ mqtt_dash 的 Rust 重写版：MQTT 运维面板（cpui 桌面应用，Windows 1
 crates 镜像走 rsproxy.cn（见 `.cargo/config.toml`，同时启用 `+crt-static`）。
 
 ```powershell
-cargo build --release               # 默认档：4.4 MB（体积最小）
-cargo build --profile release-safe  # 稳妥档：5.9 MB，worker 线程 panic 仍能优雅提示
+cargo build --release               # 默认档：约 3.6 MB（体积最小）
+cargo build --profile release-safe  # 稳妥档：约 5.0 MB，worker 线程 panic 仍能优雅提示
 cargo test                          # 单元测试
 ```
 
@@ -36,8 +37,11 @@ cargo test                          # 单元测试
 
 | 档位 | 体积 | 说明 |
 |---|---|---|
-| `release`（默认，fat LTO + opt-level=z + panic=abort） | ≈4.4 MB | 渲染 CPU 约 +15%；**worker 线程 panic 直接退出进程**，不再弹「MQTT 线程已停止」 |
-| `release-safe`（fat LTO + opt-level=s，panic 展开） | ≈5.9 MB | 行为与旧版一致：worker panic 会被 `catch_unwind` 转成提示框 |
+| `release`（默认，fat LTO + opt-level=z + panic=abort） | ≈3.6 MB（3,595,776 字节） | 渲染 CPU 约 +15%；**worker 线程 panic 直接退出进程**，不再弹「MQTT 线程已停止」 |
+| `release-safe`（fat LTO + opt-level=s，panic 展开） | ≈5.0 MB（5,017,600 字节） | 行为与旧版一致：worker panic 会被 `catch_unwind` 转成提示框 |
+
+体积控制：FTP 客户端（`src/ftp.rs`）、本地时间工具（`src/time_util.rs`）均为自实现，
+不依赖 `suppaftp`/`regex`、`chrono`、`rand`；软件 ID 清单仅使用 FTP 拉取。
 
 ## 运行
 
@@ -68,6 +72,7 @@ src/
   widgets/         status_bar / message_log / publish_bar / command_panel / dialogs / topic_search
 examples/cpui_probe.rs        GUI 探针（cpui 能力验证）
 tests/cpui_dialog_input.rs    对话框输入框的无头回归测试
+tests/cpui_menu_tooltip.rs    菜单项 tooltip 的无头回归测试
 docs/cpui-界面设计核对.md      与原 gpui 版的界面逐项核对
 docs/superpowers/  设计文档与实施计划（含每步执行修正记录）
 ```
