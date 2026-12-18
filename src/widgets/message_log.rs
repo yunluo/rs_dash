@@ -12,7 +12,9 @@
 //! 命中计数与 ▲▼ 导航、自动跟随、JSON 格式化、字号增减、清空日志、
 //! Home/End/PgUp/PgDn 滚动。
 
-use crate::state::{AppState, ConnState, MsgEntry};
+use crate::bridge::MqttHandle;
+use crate::state::{AppState, ConnState, DraftFill, MsgEntry};
+use crate::widgets::publish_bar::{do_publish, PublishNotice};
 use cpui::{Color, Font, FontSystem, Response, Ui};
 use std::collections::{HashMap, VecDeque};
 
@@ -74,6 +76,18 @@ impl LogCache {
         self.hits.clear();
         self.lines.clear();
     }
+
+    /// 显示行下标 → 所属消息 id（`counts` 里 0 行的消息自动跳过）
+    fn entry_id_at_line(&self, line: usize) -> Option<u64> {
+        let mut acc = 0usize;
+        for (&id, &n) in self.ids.iter().zip(self.counts.iter()) {
+            if line < acc + n {
+                return Some(id);
+            }
+            acc += n;
+        }
+        None
+    }
 }
 
 /// 重建缓存所需的参数（任一变化即整体重建）
@@ -94,13 +108,16 @@ pub struct MessageLogView {
     pub query: String,
     pub font_size: f32,
     pub json_fmt: bool,
-    pub autoscroll: bool,
     /// 命中导航游标
     pub nav_index: usize,
     cache: LogCache,
     cache_key: Option<CacheKey>,
     /// 单字符宽度缓存（等宽字体下 ASCII 宽度相同）
     widths: HashMap<char, f32>,
+    /// 右键菜单指向的消息快照（菜单打开期间保持不变）
+    context_entry: Option<MsgEntry>,
+    /// 右键「重发」被拦截时的提示（由 RootApp 转交 DialogsView 弹窗）
+    pub pending_notice: Option<PublishNotice>,
 }
 
 impl Default for MessageLogView {
@@ -111,11 +128,12 @@ impl Default for MessageLogView {
             query: String::new(),
             font_size: 12.0,
             json_fmt: true,
-            autoscroll: true,
             nav_index: 0,
             cache: LogCache::new(),
             cache_key: None,
             widths: HashMap::new(),
+            context_entry: None,
+            pending_notice: None,
         }
     }
 }
@@ -368,7 +386,7 @@ fn passes(dir: DirFilter, filter_mode: bool, query: &str, e: &MsgEntry) -> bool 
     .then_some(())
     .filter(|_| {
         if filter_mode && !query.is_empty() {
-            e.payload.to_lowercase().contains(&query) || e.topic.to_lowercase().contains(&query)
+            e.payload.to_lowercase().contains(query) || e.topic.to_lowercase().contains(query)
         } else {
             true
         }
@@ -550,7 +568,12 @@ fn render_line(ui: &mut Ui<'_>, line: &LogLine, t: &cpui::Theme, hl_bg: Color, h
 }
 
 /// 日志视图（工具栏 + 列表 + 底部计数）。
-pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) {
+pub fn render(
+    view: &mut MessageLogView,
+    state: &mut AppState,
+    mqtt: &mut MqttHandle,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let surface = t.surface;
     let muted = t.muted_foreground;
@@ -561,7 +584,7 @@ pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) 
     let empty_hint = if state.entries.is_empty() {
         Some(match state.conn {
             ConnState::Disconnected => {
-                "未连接 Broker —— 菜单「连接 → MQTT 连接」后，收发的消息会显示在这里"
+                "未连接 MQTT —— 菜单「连接 → MQTT 连接」后，收发的消息会显示在这里"
             }
             _ => "等待消息…（已自动发送主题发现探测）",
         })
@@ -573,6 +596,8 @@ pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) 
     let avail = ui.available_width();
     ui.column().w_fill().h_fill().children(|ui| {
         render_toolbar(view, state, avail, ui);
+        // 工具栏与日志区的分界线（亮色主题下两者底色接近，靠这条线分层）
+        ui.container(cpui::Style::row().w_fill().h(1.0).bg(t.border));
         ui.container(cpui::Style::row().w_fill().h_fill().bg(surface))
         .children(|ui| {
             if let Some(hint) = empty_hint {
@@ -580,25 +605,30 @@ pub fn render(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) 
                     ui.text(hint).text_color(muted);
                 });
             } else {
-                render_list(view, state, ui, hl_bg, hl_fg);
+                render_list(view, state, mqtt, ui, hl_bg, hl_fg);
             }
         });
-        // 底部计数
+        // 底部计数（合并为一条 12px 文本，原 11px 过小且分置两端）
         ui.row()
             .w_fill()
             .px(8.0)
             .py(4.0)
-            .justify_between()
-            .text_size(11.0)
-            .text_color(muted)
             .children(|ui| {
-                ui.text(format_args!("共 {} 条", state.entries.len()));
-                ui.text(format_args!("显示 {} 条", view.visible_count()));
+                ui.text(format_args!(
+                    "共 {} 条 · 显示 {} 条",
+                    state.entries.len(),
+                    view.visible_count()
+                ))
+                .text_size(12.0)
+                .text_color(muted);
             });
     });
 }
 
-/// 工具栏：方向过滤、搜索、筛选/高亮、命中计数、自动滚动、JSON 格式化、字号、清空。
+/// 工具栏：方向过滤、搜索、筛选/高亮、命中计数、JSON 格式化、字号、清空。
+///
+/// 宽窗口（默认 1200）单行排布；窄窗口显式拆成两行，而不是靠 flex_wrap 折行
+/// 导致同类控件被拆散、第二行靠左、搜索框被挤扁。
 fn render_toolbar(
     view: &mut MessageLogView,
     state: &mut AppState,
@@ -606,102 +636,210 @@ fn render_toolbar(
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
-    let muted = t.muted_foreground;
-    let mut query = view.query.clone();
-
-    ui
-        .row()
+    ui.row()
         .w_fill()
         // 宽度上限：否则工具栏的内容宽度会把右侧栏撑宽，窗口右边的按钮被顶出去
         .max_w(avail)
         .px(8.0)
         .py(4.0)
-        .gap(8.0)
+        .gap(4.0)
         .items_center()
-        .flex_wrap()
-        .bg(t.muted)
+        // 用窗框底色（亮色主题 #EBECF0）而不是 near-white 的 muted，
+        // 让工具栏与日志主体有清晰分界
+        .bg(t.background)
         .children(|ui| {
-            for (label, d) in [
-                ("所有消息", DirFilter::All),
-                ("已接收", DirFilter::Received),
-                ("已发送", DirFilter::Sent),
-            ] {
-                let b = ui.button(label).small();
-                let b = if view.dir == d { b.primary() } else { b.ghost() };
-                if b.clicked() {
-                    view.dir = d;
-                    view.nav_index = 0;
-                }
-            }
-            let input = ui
-                .text_input(&mut query)
-                .small()
-                .w(190.0)
-                .icon(cpui::IconName::Search)
-                .placeholder("筛选 Payload…")
-                .response();
-            if input.changed() {
-                view.query = query.trim().to_string();
-                view.nav_index = 0;
-            }
-            // Ctrl+F：显式把焦点给搜索框（autofocus 只在控件首次出现时生效，
-            // 用过一次之后再按 Ctrl+F 就没反应了）
-            if ui.action(crate::Action::FocusSearch) {
-                ui.focus(&input);
-            }
-            let b = ui.button("筛选").small();
-            let b = if view.filter_mode { b.primary() } else { b.ghost() };
-            if b.clicked() {
-                view.filter_mode = true;
-                view.nav_index = 0;
-            }
-            let b = ui.button("高亮").small();
-            let b = if !view.filter_mode { b.primary() } else { b.ghost() };
-            if b.clicked() {
-                view.filter_mode = false;
-                view.nav_index = 0;
-            }
-            // 命中计数 + ▲▼ 导航（仅高亮模式）
-            let total_hits = view.total_hits();
-            if !view.filter_mode && !view.query.is_empty() && total_hits > 0 {
-                let cur = view.nav_index % total_hits;
-                ui.text(format_args!("{}/{} 个匹配", cur + 1, total_hits))
-                    .text_sm()
-                    .text_color(muted);
-                if ui.button("▲").ghost().small().clicked() {
-                    view.nav_index = view.nav_index.saturating_sub(1);
-                }
-                if ui.button("▼").ghost().small().clicked() {
-                    view.nav_index = view.nav_index.saturating_add(1);
-                }
-            } else if view.filter_mode && !view.query.is_empty() {
-                ui.text(format_args!("筛选: {} 条", view.visible_count()))
-                    .text_sm()
-                    .text_color(muted);
-            }
-            ui.spacer();
-            ui.checkbox(&mut view.autoscroll, "自动滚动");
-            ui.checkbox(&mut view.json_fmt, "JSON 格式化");
-            if ui.button("A-").ghost().small().clicked() {
-                view.font_size = (view.font_size - 2.0).max(8.0);
-            }
-            ui.text(format_args!("{:.0}", view.font_size)).text_sm();
-            if ui.button("A+").ghost().small().clicked() {
-                view.font_size = (view.font_size + 2.0).min(24.0);
-            }
-            if ui.button("清空日志").ghost().small().clicked() {
-                state.entries.clear();
-                view.cache.clear();
-                view.cache_key = None;
-                view.nav_index = 0;
+            if avail >= 900.0 {
+                // 单行：过滤条件 + 显示选项 + 字号 + 清空
+                toolbar_dir_group(view, ui);
+                crate::widgets::vdivider(ui);
+                // 搜索框吃满中间剩余宽度（去掉自动滚动开关后空间更充裕）
+                toolbar_search_group(view, ui);
+                crate::widgets::vdivider(ui);
+                toolbar_display_group(view, ui);
+                crate::widgets::vdivider(ui);
+                toolbar_font_group(view, ui);
+                crate::widgets::vdivider(ui);
+                toolbar_clear_group(view, state, ui);
+            } else {
+                // 窄窗口两行：第一行过滤条件（搜索框吃满剩余宽度），第二行显示/字号/清空
+                ui.column().w_fill().gap(4.0).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(4.0)
+                        .items_center()
+                        .children(|ui| {
+                            toolbar_dir_group(view, ui);
+                            crate::widgets::vdivider(ui);
+                            toolbar_search_group(view, ui);
+                        });
+                    ui.row()
+                        .w_fill()
+                        .gap(4.0)
+                        .items_center()
+                        .children(|ui| {
+                            toolbar_display_group(view, ui);
+                            ui.spacer();
+                            toolbar_font_group(view, ui);
+                            crate::widgets::vdivider(ui);
+                            toolbar_clear_group(view, state, ui);
+                        });
+                });
             }
         });
+}
+
+fn toolbar_dir_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
+    // 方向过滤：分段控件（选中态浅底，不用实心主色，避免与「发布」抢焦点）
+    if let Some(dir) = crate::widgets::segmented(
+        ui,
+        view.dir,
+        &[
+            ("所有消息", DirFilter::All),
+            ("已接收", DirFilter::Received),
+            ("已发送", DirFilter::Sent),
+        ],
+    ) {
+        view.dir = dir;
+        view.nav_index = 0;
+    }
+}
+
+fn toolbar_search_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
+    let muted = ui.theme().muted_foreground;
+    let mut query = view.query.clone();
+    let base = ui
+        .text_input(&mut query)
+        .small()
+        .icon(cpui::IconName::Search)
+        .placeholder("筛选消息内容…")
+        .clearable();
+    // 吃满行内剩余宽度：宽窗口下拉长，窄窗口两行布局里同样铺满第一行
+    let input = base.w_fill().response();
+    if input.changed() {
+        view.query = query.trim().to_string();
+        view.nav_index = 0;
+    }
+    // Ctrl+F：显式把焦点给搜索框（autofocus 只在控件首次出现时生效，
+    // 用过一次之后再按 Ctrl+F 就没反应了）
+    if ui.action(crate::Action::FocusSearch) {
+        ui.focus(&input);
+    }
+    // 匹配方式：筛选（隐藏不匹配）/ 高亮（全部显示并标出命中）
+    if let Some(filter_mode) =
+        crate::widgets::segmented(ui, view.filter_mode, &[("筛选", true), ("高亮", false)])
+    {
+        view.filter_mode = filter_mode;
+        view.nav_index = 0;
+    }
+    // 命中计数 + ▲▼ 导航（仅高亮模式且有命中时）。
+    // 筛选模式不再显示「筛选: N 条」——底部计数条已有「显示 N 条」。
+    let total_hits = view.total_hits();
+    if !view.filter_mode && !view.query.is_empty() && total_hits > 0 {
+        let cur = view.nav_index % total_hits;
+        // 仅显示 "当前/总数"（窄格式），给导航按钮省出宽度，避免单行工具栏被挤压换行
+        ui.text(format_args!("{}/{}", cur + 1, total_hits))
+            .text_sm()
+            .text_color(muted);
+        if ui
+            .button("▲")
+            .ghost()
+            .small()
+            .tooltip("上一个匹配")
+            .clicked()
+        {
+            view.nav_index = view.nav_index.saturating_sub(1);
+        }
+        if ui
+            .button("▼")
+            .ghost()
+            .small()
+            .tooltip("下一个匹配")
+            .clicked()
+        {
+            view.nav_index = view.nav_index.saturating_add(1);
+        }
+    }
+}
+
+fn toolbar_display_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
+    ui.checkbox(&mut view.json_fmt, "JSON 格式化");
+}
+
+fn toolbar_font_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
+    if ui
+        .button("A-")
+        .ghost()
+        .small()
+        .tooltip("缩小日志字号")
+        .clicked()
+    {
+        view.font_size = (view.font_size - 2.0).max(8.0);
+    }
+    ui.text(format_args!("{:.0}", view.font_size)).text_sm();
+    if ui
+        .button("A+")
+        .ghost()
+        .small()
+        .tooltip("放大日志字号")
+        .clicked()
+    {
+        view.font_size = (view.font_size + 2.0).min(24.0);
+    }
+}
+
+fn toolbar_clear_group(view: &mut MessageLogView, state: &mut AppState, ui: &mut Ui<'_>) {
+    if ui
+        .button("清空日志")
+        .ghost()
+        .small()
+        .tooltip("清空全部消息")
+        .clicked()
+    {
+        state.entries.clear();
+        view.cache.clear();
+        view.cache_key = None;
+        view.nav_index = 0;
+    }
+}
+
+/// 右键菜单动作
+enum ContextAction {
+    Fill,
+    Resend,
+    Blacklist,
+}
+
+/// 指针位置 → 列表显示行下标（用于右键命中具体消息）。
+fn row_at_pointer(
+    pointer: (f32, f32),
+    rect: cpui::Rect,
+    offset: f32,
+    row_h: f32,
+    line_count: usize,
+) -> Option<usize> {
+    if row_h <= 0.0 || line_count == 0 {
+        return None;
+    }
+    if pointer.0 < rect.x
+        || pointer.0 > rect.x + rect.w
+        || pointer.1 < rect.y
+        || pointer.1 > rect.y + rect.h
+    {
+        return None;
+    }
+    let y = pointer.1 - rect.y + offset;
+    if y < 0.0 {
+        return None;
+    }
+    let row = (y / row_h).floor() as usize;
+    (row < line_count).then_some(row)
 }
 
 /// 日志列表（固定行高的虚拟列表）。
 fn render_list(
     view: &mut MessageLogView,
-    state: &AppState,
+    state: &mut AppState,
+    mqtt: &mut MqttHandle,
     ui: &mut Ui<'_>,
     hl_bg: Color,
     hl_fg: Color,
@@ -724,13 +862,12 @@ fn render_list(
     let line_count = view.cache.lines.len();
     let row_h = (view.font_size * 1.45).max(14.0);
     let lines: Vec<LogLine> = view.cache.lines.iter().cloned().collect();
-    let mut list = ui
+    // 默认始终自动滚动到最新消息（新消息到达时保持贴底；用户手动上滚后不强行拉回）
+    let list = ui
         .list(line_count)
         .row_height(row_h)
-        .fill();
-    if view.autoscroll {
-        list = list.stick_to_end();
-    }
+        .fill()
+        .stick_to_end();
     let resp: Response = list.show(|ui, row| {
         if let Some(line) = lines.get(row) {
             // 左侧留白 8px（原版日志行的 px_2）
@@ -755,6 +892,66 @@ fn render_list(
     if ui.action(crate::Action::ScrollLogPageDown) {
         let off = ui.scroll_offset(&resp);
         ui.set_scroll_offset(&resp, off + page * row_h);
+    }
+
+    // 右键定位消息 + 上下文菜单（复制主题/载荷、填入发布栏、重发）。
+    // 列表响应只告诉「列表内发生了右键」，用指针坐标换算显示行再映射到消息。
+    if resp.secondary_clicked() {
+        view.context_entry = None;
+        if let Some(pointer) = ui.input().pointer {
+            let off = ui.scroll_offset(&resp);
+            if let Some(line_ix) = row_at_pointer(pointer, resp.rect(), off, row_h, line_count) {
+                if let Some(id) = view.cache.entry_id_at_line(line_ix) {
+                    if let Some(entry) = state.entries.iter().rev().find(|e| e.id == id) {
+                        view.context_entry = Some(entry.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(entry) = view.context_entry.clone() {
+        let chosen = ui.context_menu(&resp).children(|ui| {
+            let mut action = None;
+            if ui.menu_item("复制主题").clicked() {
+                ui.copy_text(entry.topic.clone());
+            }
+            if ui.menu_item("复制载荷").clicked() {
+                ui.copy_text(entry.payload.clone());
+            }
+            ui.menu_separator();
+            if ui.menu_item("填入发布栏").clicked() {
+                action = Some(ContextAction::Fill);
+            }
+            if ui.menu_item("重发").clicked() {
+                action = Some(ContextAction::Resend);
+            }
+            ui.menu_separator();
+            if ui.menu_item("加入主题黑名单").clicked() {
+                action = Some(ContextAction::Blacklist);
+            }
+            action
+        });
+        match chosen {
+            None => view.context_entry = None,
+            Some(Some(ContextAction::Fill)) => {
+                state.draft = Some(DraftFill {
+                    topic: Some(entry.topic.clone()),
+                    payload: entry.payload.clone(),
+                });
+            }
+            Some(Some(ContextAction::Resend)) => {
+                if let Some(notice) = do_publish(state, mqtt, &entry.topic, &entry.payload) {
+                    view.pending_notice = Some(notice);
+                }
+            }
+            Some(Some(ContextAction::Blacklist)) => {
+                if crate::blacklist::add(&mut state.topic_blacklist, &entry.topic) {
+                    log::info!("加入主题黑名单: {}", entry.topic);
+                    crate::widgets::dialogs::save_subscribe_config(state);
+                }
+            }
+            Some(None) => {}
+        }
     }
 }
 
@@ -863,5 +1060,29 @@ mod tests {
         let dim = spans.iter().find(|s| s.2 == SegStyle::Dim).unwrap();
         assert_eq!(dim.1, block.len());
         assert!(block.is_char_boundary(dim.0) && block.is_char_boundary(dim.1));
+    }
+
+    #[test]
+    fn entry_id_at_line_skips_filtered_entries() {
+        let mut cache = LogCache::new();
+        cache.ids.extend([10, 11, 12]);
+        cache.counts.extend([0, 3, 2]);
+        assert_eq!(cache.entry_id_at_line(0), Some(11));
+        assert_eq!(cache.entry_id_at_line(2), Some(11));
+        assert_eq!(cache.entry_id_at_line(3), Some(12));
+        assert_eq!(cache.entry_id_at_line(4), Some(12));
+        assert_eq!(cache.entry_id_at_line(5), None);
+    }
+
+    #[test]
+    fn row_at_pointer_maps_scrolled_content() {
+        let rect = cpui::Rect::new(0.0, 10.0, 100.0, 50.0);
+        // y=35 在列表内偏移 25px → 第 1 行；再向下滚 20px（一行）→ 第 2 行
+        assert_eq!(row_at_pointer((10.0, 35.0), rect, 0.0, 20.0, 10), Some(1));
+        assert_eq!(row_at_pointer((10.0, 35.0), rect, 20.0, 20.0, 10), Some(2));
+        // 列表外、无效行高、超出总行数 → 不命中
+        assert_eq!(row_at_pointer((10.0, 5.0), rect, 0.0, 20.0, 10), None);
+        assert_eq!(row_at_pointer((10.0, 35.0), rect, 0.0, 20.0, 1), None);
+        assert_eq!(row_at_pointer((10.0, 35.0), rect, 0.0, 0.0, 10), None);
     }
 }

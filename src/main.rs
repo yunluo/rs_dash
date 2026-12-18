@@ -3,11 +3,13 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod blacklist;
 mod bridge;
 mod commands;
 mod config;
 mod discovery;
 mod echo_filter;
+mod export;
 mod logger;
 mod mqtt_worker;
 mod s3;
@@ -63,6 +65,9 @@ fn main() {
     // 主题：恢复上次选择（db/theme.json；缺省德拉库拉），即时生效
     let saved_theme = store::load_theme_name(std::path::Path::new("db/theme.json")).unwrap_or_default();
     let (palette, theme) = theme::theme_by_name(&saved_theme);
+    // 窗口/界面状态（db/ui_state.json；缺省 1200×800）
+    let ui_state =
+        store::UiState::load(std::path::Path::new("db/ui_state.json")).sane();
 
     let mut state = AppState::new(
         cmd_list,
@@ -72,6 +77,7 @@ fn main() {
     );
     // 应用设置（db/settings.json；缺省值 = 原硬编码地址）
     state.settings = store::Settings::load(std::path::Path::new("db/settings.json"));
+    state.topic_blacklist = sub_cfg.topic_blacklist.clone();
     state.current_theme = palette.name.to_string();
 
     // 有界事件通道：洪峰下 producer（poll 任务）等待 UI 消费形成背压，
@@ -111,17 +117,21 @@ fn main() {
     fonts.mono = vec![cpui::FontSpec::Name("Consolas".into())];
 
     let mut options = Options::new(version::APP_TITLE)
-        .size(1200.0, 800.0)
-        .min_size(900.0, 600.0)
+        .size(ui_state.width, ui_state.height)
+        .min_size(store::UiState::MIN_WIDTH, store::UiState::MIN_HEIGHT)
         // 无系统标题栏：由 RootView 自绘标题栏（拖动/最小化/最大化/关闭）
         .decorations(false)
         .appearance(palette.appearance())
         .keymap(keymap);
+    if let (Some(x), Some(y)) = (ui_state.x, ui_state.y) {
+        options = options.position(x, y);
+    }
     options.themes = (theme, theme);
     options.fonts = fonts;
 
     let mut app = RootApp::new(state, mqtt, events);
     app.applied_theme = palette.name.to_string();
+    app.restore_ui_state(ui_state);
     if let Err(e) = cpui::run(options, app) {
         startup_fail(&format!("窗口创建失败: {e}"));
     }

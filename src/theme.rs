@@ -91,9 +91,21 @@ pub static THEMES: &[Palette] = &[
 
 pub const DEFAULT_THEME: &str = "德拉库拉";
 
+/// 文本框聚焦用的主题变体：去掉 cpui text_input 聚焦时的 3px 外焦点环，
+/// 只保留 1px 主色边框（焦点环经 `with_theme` 仅作用于输入框，不影响按钮/菜单的键盘焦点环）。
+pub fn input_theme(mut theme: Theme) -> Theme {
+    theme.ring = theme.ring.alpha(0.0);
+    theme
+}
+
 /// 全部主题名（菜单顺序）
 pub fn theme_names() -> Vec<&'static str> {
     THEMES.iter().map(|t| t.name).collect()
+}
+
+/// 该主题是否为暗色（主题菜单按明暗分组）。
+pub fn is_dark(name: &str) -> bool {
+    by_name(name).map(|p| p.dark).unwrap_or(true)
 }
 
 fn by_name(name: &str) -> Option<&'static Palette> {
@@ -155,7 +167,9 @@ impl Palette {
         t.success_foreground = on_color(self.green);
         t.warning = hex(self.yellow);
         t.warning_foreground = on_color(self.yellow);
-        t.ring = accent;
+        // 焦点环用半透明主色（与 cpui 默认 Theme 的 ring alpha 一致：亮 0.28 / 暗 0.4）。
+        // 直接用 accent 会把 3px 焦点环画成实心主色，输入框聚焦时边缘过重。
+        t.ring = accent.alpha(if self.dark { 0.4 } else { 0.28 });
         t.shadow = Color::hex(0x000000).alpha(0.35);
         t.scrim = Color::hex(0x000000).alpha(0.45);
         t.tooltip = popup;

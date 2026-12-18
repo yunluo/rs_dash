@@ -6,13 +6,20 @@
 use crate::bridge::{gen_client_id, ConnParams, MqttHandle};
 use crate::commands::{substitute, Command, ParamKind};
 use crate::state::{AppState, ConnState, DraftFill};
-use cpui::{Style, Ui};
+use cpui::{FileDialogOutcome, Ui};
 use std::collections::HashMap;
 
 // 连接缺省凭据（用户要求保持硬编码；服务器/端口/心跳已改为「工具 → 设置」录入，
 // 存 db/settings.json，连接对话框从这里取默认值）
 const DEFAULT_USER: &str = "52190675";
 const DEFAULT_PASS: &str = "52190675.";
+
+/// 导出结果提示（成功/失败由单按钮对话框展示）
+#[derive(Clone, Debug)]
+pub struct ExportNotice {
+    pub ok: bool,
+    pub text: String,
+}
 
 /// 对话框草稿。
 #[derive(Default)]
@@ -42,6 +49,14 @@ pub struct DialogsView {
     pub conn_password: String,
     // —— 订阅 ——
     pub sub_topic: String,
+    pub sub_blacklist_input: String,
+    // —— 导出数据 ——
+    /// 导出格式："json"（默认）| "csv"
+    pub export_format: String,
+    /// 已弹出系统保存对话框、等待返回的格式
+    pub export_pending: Option<String>,
+    /// 上次导出的结果提示
+    pub export_notice: Option<ExportNotice>,
     // —— 命令参数 ——
     pub param_index: Option<usize>,
     pub param_values: Vec<String>,
@@ -56,6 +71,13 @@ pub struct DialogsView {
     pub cmd_payload: String,
     pub cmd_params: String,
     pub cmd_favorite: bool,
+    // —— 确认 / 提示弹窗状态 ——
+    /// 待确认删除的命令下标（AlertDialog "delete_command"）
+    pub confirm_delete: Option<usize>,
+    /// 被拦截的删除目标（AlertDialog "blocked_delete"）
+    pub blocked_delete: Option<String>,
+    /// 发布/重发被拦截或校验失败的提示（dialog "publish_failed"：标题, 文案）
+    pub publish_notice: Option<(String, String)>,
 }
 
 /// 一行「标签 + 输入框」，返回输入框的结果（回车提交等）。
@@ -66,20 +88,23 @@ fn field(
     placeholder: &str,
     masked: bool,
 ) -> cpui::Response {
+    let t = ui.theme();
+    let muted = t.muted_foreground;
     // 行必须占满：否则输入框的 w_fill 在自适应宽度的行里会塌成 0 宽。
     ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-        ui.text(label).w(88.0);
+        ui.text(label).w(88.0).text_color(muted);
         let input = ui.text_input(value).small().w_fill();
         let input = if masked { input.password() } else { input };
         input.placeholder(placeholder).response()
     })
 }
 
-/// 保存订阅配置（启动时自动订阅 # / 发布后自动订阅 result）。
-fn save_subscribe_config(s: &AppState) {
+/// 保存订阅配置（启动时自动订阅 # / 发布后自动订阅 result / 主题黑名单）。
+pub(crate) fn save_subscribe_config(s: &AppState) {
     let cfg = crate::store::SubscribeConfig {
         subscribe_all: s.subscribe_all,
         subscribe_result: s.subscribe_result,
+        topic_blacklist: s.topic_blacklist.clone(),
     };
     if let Err(e) = cfg.save(std::path::Path::new("db/subscribe_config.json")) {
         log::warn!("保存订阅配置失败: {e}");
@@ -144,12 +169,18 @@ pub fn open_connect(state: &AppState, view: &mut DialogsView) {
 /// 订阅管理对话框
 pub fn open_subscribe(view: &mut DialogsView) {
     view.sub_topic.clear();
+    view.sub_blacklist_input.clear();
     view.pending_open = Some("subscribe");
 }
 
 /// 关于对话框（对齐 mqtt_dash AboutDialog 的信息结构）
 pub fn open_about(view: &mut DialogsView) {
     view.pending_open = Some("about");
+}
+
+/// 导出数据对话框（格式选择 → 系统保存对话框 → 结果提示）
+pub fn open_export(view: &mut DialogsView) {
+    view.pending_open = Some("export");
 }
 
 /// 参数设置对话框：确认后把 {param} 替换为输入值并填充发布栏
@@ -223,13 +254,116 @@ pub fn render(view: &mut DialogsView, state: &mut AppState, mqtt: &mut MqttHandl
     if let Some(key) = view.pending_open.take() {
         ui.open_dialog(key);
     }
+    // 系统保存对话框是非阻塞的，关闭后选中的路径在后续帧通过 Input 送回
+    poll_export_file_dialog(view, state, ui);
     render_settings(view, state, ui);
     render_connect(view, state, mqtt, ui);
     render_subscribe(view, state, mqtt, ui);
+    render_export(view, state, ui);
     render_about(ui);
     render_command_manage(view, state, ui);
     render_param(view, state, ui);
     render_command_edit(view, state, ui);
+
+    // 提示/确认弹窗：每帧声明（cpui 只保留每帧声明过的 dialog），
+    // 放在最后声明，保证叠在管理命令等对话框之上。
+    // 单按钮提示用普通 dialog 自绘（cpui AlertDialog 固定渲染两个按钮，
+    // 不指定 cancel 时还会显示英文 "Cancel"）。
+    let _ = ui.dialog("screen_none").title("截图").children(|ui| {
+        ui.column().w_fill().gap(12.0).children(|ui| {
+            ui.text("暂无截图链接 —— 向独立机台发送 cmd:screen 后自动更新")
+                .muted();
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button("知道了").primary().clicked() {
+                    ui.close_dialog("screen_none");
+                }
+            });
+        });
+    });
+    // 导出结果提示（成功/失败共用单按钮对话框）
+    if let Some(notice) = view.export_notice.clone() {
+        let title = if notice.ok { "导出成功" } else { "导出失败" };
+        let closed = ui.dialog("export_result").title(title).children(|ui| {
+            let mut close = false;
+            ui.column().w_fill().gap(12.0).children(|ui| {
+                ui.text(notice.text.clone()).muted();
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if ui.button("知道了").primary().clicked() {
+                        ui.close_dialog("export_result");
+                        close = true;
+                    }
+                });
+            });
+            close
+        });
+        if closed == Some(true) || !ui.is_dialog_open("export_result") {
+            view.export_notice = None;
+        }
+    }
+    // 发布/重发校验或拦截提示（单按钮；标题与文案随原因变化）
+    if let Some((title, text)) = view.publish_notice.clone() {
+        let closed = ui
+            .dialog("publish_failed")
+            .title(title)
+            .children(|ui| {
+                let mut close = false;
+                ui.column().w_fill().gap(12.0).children(|ui| {
+                    ui.text(text.clone()).muted();
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui.button("知道了").primary().clicked() {
+                            ui.close_dialog("publish_failed");
+                            close = true;
+                        }
+                    });
+                });
+                close
+            });
+        if closed == Some(true) || !ui.is_dialog_open("publish_failed") {
+            view.publish_notice = None;
+        }
+    }
+    if let Some(target) = view.blocked_delete.clone() {
+        let closed = ui
+            .dialog("blocked_delete")
+            .title("禁止删除")
+            .children(|ui| {
+                let mut close = false;
+                ui.column().w_fill().gap(12.0).children(|ui| {
+                    ui.text(format!("目标路径在禁止清单内，无法删除：\n{target}"))
+                        .muted();
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui.button("知道了").primary().clicked() {
+                            ui.close_dialog("blocked_delete");
+                            close = true;
+                        }
+                    });
+                });
+                close
+            });
+        if closed == Some(true) || !ui.is_dialog_open("blocked_delete") {
+            view.blocked_delete = None;
+        }
+    }
+    if let Some(i) = view.confirm_delete {
+        let name = state
+            .commands
+            .get(i)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let confirmed = ui
+            .alert_dialog("delete_command", "删除命令")
+            .description(format!("确定要删除「{name}」吗？此操作不可撤销。"))
+            .confirm("删除")
+            .cancel("取消")
+            .danger()
+            .confirmed();
+        if confirmed {
+            state.delete_command(i);
+            view.confirm_delete = None;
+        } else if !ui.is_dialog_open("delete_command") {
+            view.confirm_delete = None;
+        }
+    }
 }
 
 /// 设置对话框
@@ -239,35 +373,35 @@ fn render_settings(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>
         ui.column().w_fill().gap(8.0).children(|ui| {
             field(ui, "服务器", &mut view.set_host, "127.0.0.1", false);
             field(ui, "端口", &mut view.set_port, "1883", false);
-            field(ui, "心跳(秒)", &mut view.set_keepalive, "60", false);
-            field(ui, "截图URL", &mut view.set_screen, "", false);
-            ui.text("软件 ID 清单").text_size(12.0);
-            // 来源切换：两个小按钮做 segmented toggle（选中态 primary）
+            field(ui, "心跳（秒）", &mut view.set_keepalive, "60", false);
+            field(ui, "截图 URL", &mut view.set_screen, "", false);
+            ui.separator();
+            ui.text("软件 ID 清单")
+                .text_size(12.0)
+                .font_medium()
+                .muted();
+            // 来源切换：分段控件（浅底选中，不与「保存」争抢主色）
             ui.row().gap(8.0).items_center().children(|ui| {
-                ui.text("来源").w(88.0);
-                for (label, value) in [("FTP", "ftp"), ("S3", "s3")] {
-                    let b = ui.button(label).small();
-                    let b = if view.set_source == value {
-                        b.primary()
-                    } else {
-                        b.ghost()
-                    };
-                    if b.clicked() {
-                        view.set_source = value.to_string();
-                    }
+                let t = ui.theme();
+                ui.text("来源").w(88.0).text_color(t.muted_foreground);
+                let current = if view.set_source == "s3" { "s3" } else { "ftp" };
+                if let Some(v) =
+                    crate::widgets::segmented(ui, current, &[("FTP", "ftp"), ("S3", "s3")])
+                {
+                    view.set_source = v.to_string();
                 }
             });
             if view.set_source == "s3" {
-                field(ui, "S3地址", &mut view.set_s3_endpoint, "如 http://10.0.0.1:9000", false);
+                field(ui, "S3 地址", &mut view.set_s3_endpoint, "如 http://10.0.0.1:9000", false);
                 field(ui, "桶", &mut view.set_s3_bucket, "", false);
-                field(ui, "S3路径", &mut view.set_s3_prefix, "如 pypi/log", false);
+                field(ui, "S3 路径", &mut view.set_s3_prefix, "如 pypi/log", false);
                 field(ui, "AK", &mut view.set_s3_ak, "留空 = 匿名访问", false);
                 field(ui, "SK", &mut view.set_s3_sk, "", true);
             } else {
-                field(ui, "FTP地址", &mut view.set_ftp_host, "", false);
-                field(ui, "FTP路径", &mut view.set_ftp_path, "", false);
-                field(ui, "FTP用户", &mut view.set_ftp_user, "", false);
-                field(ui, "FTP密码", &mut view.set_ftp_pass, "", true);
+                field(ui, "FTP 地址", &mut view.set_ftp_host, "", false);
+                field(ui, "FTP 路径", &mut view.set_ftp_path, "", false);
+                field(ui, "FTP 用户", &mut view.set_ftp_user, "", false);
+                field(ui, "FTP 密码", &mut view.set_ftp_pass, "", true);
             }
             ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
                 if ui.button("取消").clicked() {
@@ -349,7 +483,7 @@ fn render_connect(
                 connect = true;
             }
             field(ui, "端口", &mut view.conn_port, "1883", false);
-            field(ui, "心跳(秒)", &mut view.conn_keepalive, "60", false);
+            field(ui, "心跳（秒）", &mut view.conn_keepalive, "60", false);
             field(ui, "Client ID", &mut view.conn_client_id, "", false);
             field(ui, "用户名", &mut view.conn_username, "", false);
             field(ui, "密码", &mut view.conn_password, "", true);
@@ -398,11 +532,13 @@ fn render_subscribe(
     ui: &mut Ui<'_>,
 ) {
     let mut add = false;
+    let mut add_blacklist = false;
     let mut subscribe_all = state.subscribe_all;
     let mut subscribe_result = state.subscribe_result;
     ui.dialog("subscribe").title("订阅管理").children(|ui| {
         ui.column().w_fill().gap(8.0).children(|ui| {
-            ui.row().gap(8.0).items_center().children(|ui| {
+            // 行必须 w_fill：否则输入框的 w_fill 在自适应宽度的行里会塌成一小格
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
                 let input = ui
                     .text_input(&mut view.sub_topic)
                     .small()
@@ -454,21 +590,67 @@ fn render_subscribe(
                 }
             });
             ui.separator();
-            // 已订阅列表
+            // 已订阅列表（数量多时滚动，不再无裁剪地溢出）
             if state.subscriptions.is_empty() {
-                ui.text("（暂无订阅）");
+                ui.text("（暂无订阅）").muted();
             } else {
-                ui.container(Style::column().w_fill().max_h(280.0)).children(|ui| {
-                    let subs = state.subscriptions.clone();
+                let subs = state.subscriptions.clone();
+                // 行高约 24 + gap 2：内容高度刚好贴合，超出 280 才出现滚动条
+                let list_h = (subs.len() as f32 * 26.0 - 2.0).clamp(24.0, 280.0);
+                ui.scroll().w_fill().h(list_h).gap(2.0).children(|ui| {
                     for topic in subs {
-                        ui.row().w_fill().justify_between().items_center().children(|ui| {
-                            ui.text(topic.clone());
+                        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text(topic.clone()).truncate();
+                            });
                             if ui.button("取消订阅").ghost().small().clicked() {
                                 mqtt.unsubscribe(topic.clone());
                                 state.subscriptions.retain(|x| *x != topic);
                                 // 手动退订也清掉自动订阅记录，避免 LRU 之后又退订一次
                                 state.auto_result_subs.retain(|x| *x != topic);
                                 state.stats_subs = state.subscriptions.len() as u64;
+                            }
+                        });
+                    }
+                });
+            }
+            ui.separator();
+            // 订阅主题黑名单：命中（含 # / + 通配）的消息直接忽略，避免订阅 # 后被噪声刷屏
+            ui.text("订阅主题黑名单")
+                .text_size(12.0)
+                .font_medium()
+                .muted();
+            ui.text("命中的消息不会出现在消息日志、发现树，也不计入统计（支持 # 和 + 通配）")
+                .text_size(11.0)
+                .muted();
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                let input = ui
+                    .text_input(&mut view.sub_blacklist_input)
+                    .small()
+                    .w_fill()
+                    .placeholder("黑名单主题（如 noise/#）")
+                    .response();
+                if input.submitted() {
+                    add_blacklist = true;
+                }
+                if ui.button("添加").small().clicked() {
+                    add_blacklist = true;
+                }
+            });
+            if state.topic_blacklist.is_empty() {
+                ui.text("（暂无黑名单）").muted();
+            } else {
+                let patterns = state.topic_blacklist.clone();
+                let list_h = (patterns.len() as f32 * 26.0 - 2.0).clamp(24.0, 150.0);
+                ui.scroll().w_fill().h(list_h).gap(2.0).children(|ui| {
+                    for pattern in patterns {
+                        ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text(pattern.clone()).truncate();
+                            });
+                            if ui.button("移除").ghost().small().clicked() {
+                                crate::blacklist::remove(&mut state.topic_blacklist, &pattern);
+                                save_subscribe_config(state);
                             }
                         });
                     }
@@ -494,6 +676,129 @@ fn render_subscribe(
             state.auto_result_subs.retain(|x| *x != t);
             view.sub_topic.clear();
         }
+    }
+    if add_blacklist {
+        let p = view.sub_blacklist_input.trim().to_string();
+        if crate::blacklist::add(&mut state.topic_blacklist, &p) {
+            log::info!("加入主题黑名单: {p}");
+            save_subscribe_config(state);
+            view.sub_blacklist_input.clear();
+        } else if !p.is_empty() {
+            // 重复条目：保留输入框内容，不重复保存
+            log::debug!("主题黑名单未变化（重复或已达上限）: {p}");
+        }
+    }
+}
+
+/// 等待系统保存对话框返回并执行导出。
+///
+/// cpui 的系统文件对话框非阻塞：点击导出后先 `show_file_dialog` 登记，
+/// 选完路径后由后续帧的 `Input.file_dialog` 送回，这里负责写文件与结果提示。
+fn poll_export_file_dialog(view: &mut DialogsView, state: &AppState, ui: &mut Ui<'_>) {
+    enum Outcome {
+        Chosen(std::path::PathBuf),
+        Cancelled,
+        Unavailable,
+    }
+    let outcome = match ui.file_dialog_outcome("export_messages") {
+        Some(FileDialogOutcome::Chosen(paths)) => {
+            paths.first().cloned().map(Outcome::Chosen)
+        }
+        Some(FileDialogOutcome::Cancelled) => Some(Outcome::Cancelled),
+        Some(FileDialogOutcome::Unavailable) => Some(Outcome::Unavailable),
+        // 枚举带 #[non_exhaustive]
+        Some(_) => None,
+        None => return,
+    };
+    let Some(outcome) = outcome else { return };
+    let key = view
+        .export_pending
+        .take()
+        .unwrap_or_else(|| view.export_format.clone());
+    let format = crate::export::ExportFormat::from_key(&key);
+    match outcome {
+        Outcome::Chosen(mut path) => {
+            crate::export::with_default_extension(&mut path, format);
+            let notice = match crate::export::export_to_file(&path, &state.entries, format) {
+                Ok(n) => ExportNotice {
+                    ok: true,
+                    text: format!("已导出 {n} 条消息至:\n{}", path.display()),
+                },
+                Err(e) => {
+                    log::error!("导出失败: {e}");
+                    ExportNotice {
+                        ok: false,
+                        text: format!("导出失败：{e}"),
+                    }
+                }
+            };
+            view.export_notice = Some(notice);
+            ui.close_dialog("export");
+            ui.open_dialog("export_result");
+        }
+        Outcome::Cancelled => {}
+        Outcome::Unavailable => {
+            view.export_notice = Some(ExportNotice {
+                ok: false,
+                text: "系统文件对话框不可用，无法选择保存路径".to_string(),
+            });
+            ui.close_dialog("export");
+            ui.open_dialog("export_result");
+        }
+    }
+}
+
+/// 导出数据对话框
+fn render_export(view: &mut DialogsView, state: &AppState, ui: &mut Ui<'_>) {
+    let mut pick_path = false;
+    let count = state.entries.len();
+    ui.dialog("export").title("导出数据").children(|ui| {
+        ui.column().w_fill().gap(8.0).children(|ui| {
+            ui.text(format!("将导出当前消息历史中的 {count} 条消息"));
+            ui.text("JSON 保留字段结构；CSV 带 UTF-8 BOM，可直接用 Excel 打开")
+                .text_size(12.0)
+                .muted();
+            ui.row().gap(8.0).items_center().children(|ui| {
+                let t = ui.theme();
+                ui.text("格式").w(88.0).text_color(t.muted_foreground);
+                let current = if view.export_format == "csv" {
+                    "csv"
+                } else {
+                    "json"
+                };
+                if let Some(v) =
+                    crate::widgets::segmented(ui, current, &[("JSON", "json"), ("CSV", "csv")])
+                {
+                    view.export_format = v.to_string();
+                }
+            });
+            ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close_dialog("export");
+                }
+                if ui
+                    .button("选择保存位置并导出…")
+                    .primary()
+                    .disabled(count == 0)
+                    .clicked()
+                {
+                    pick_path = true;
+                }
+            });
+        });
+    });
+    if pick_path {
+        let format = crate::export::ExportFormat::from_key(&view.export_format);
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let default_name = format!("messages_{stamp}.{}", format.extension());
+        ui.show_file_dialog(
+            "export_messages",
+            cpui::FileDialog::save_file()
+                .title("选择导出路径")
+                .filter(format.filter_name(), &[format.extension()])
+                .file_name(default_name),
+        );
+        view.export_pending = Some(format.key().to_string());
     }
 }
 
@@ -523,7 +828,7 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
     };
     let mut insert = false;
     ui.dialog("param")
-        .title(format!("参数设置: {}", cmd.name))
+        .title(format!("参数设置：{}", cmd.name))
         .children(|ui| {
             ui.column().w_fill().gap(8.0).children(|ui| {
                 let topic_hint = if cmd.topic.is_empty() {
@@ -531,19 +836,22 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
                 } else {
                     cmd.topic.clone()
                 };
-                ui.text(format!("主题: {topic_hint}")).text_size(12.0);
+                ui.text(format!("主题：{topic_hint}"))
+                    .text_size(12.0)
+                    .muted();
                 for (i, p) in cmd.params.iter().enumerate() {
                     let hint = match &p.kind {
+                        ParamKind::Combo { options } if options.is_empty() => p.name.clone(),
                         ParamKind::Combo { options } => {
-                            format!("{}（可选: {}）", p.name, options.join("/"))
+                            format!("{}（可选：{}）", p.name, options.join(" / "))
                         }
                         ParamKind::Number => format!("{}（数字）", p.name),
                         ParamKind::String => p.name.clone(),
                     };
-                    ui.text(hint).text_size(12.0);
+                    ui.text(hint).text_size(12.0).muted();
                     if let Some(v) = view.param_values.get_mut(i) {
                         let input = ui.text_input(v).small().w_fill();
-                        input.placeholder(&format!("请输入{}", p.name));
+                        input.placeholder(format!("请输入 {}", p.name));
                     }
                 }
                 ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
@@ -584,9 +892,8 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
         if crate::commands::is_blocked_delete(&filled) {
             let target = crate::commands::delete_file_target(&filled).unwrap_or_default();
             ui.close_dialog("param");
-            ui.alert_dialog("blocked_delete", "禁止删除")
-                .description(format!("目标路径在禁止清单内，无法删除:\n{target}"))
-                .confirm("知道了");
+            view.blocked_delete = Some(target);
+            ui.open_dialog("blocked_delete");
             return;
         }
         // 同 activate_command：只填 payload，不覆盖发布栏主题
@@ -614,18 +921,18 @@ fn render_command_edit(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui
                     "主题（可选，留空使用发布栏当前主题）",
                     false,
                 );
-                ui.text("消息内容").text_size(12.0);
+                ui.text("消息内容").text_size(12.0).muted();
                 ui.text_input(&mut view.cmd_payload)
                     .small()
                     .multiline(3)
                     .w_fill()
                     .placeholder("消息内容，用 {参数名} 标记占位符\n例: cmd:ping|{host}|{count}");
-                ui.text("参数定义").text_size(12.0);
+                ui.text("参数定义").text_size(12.0).muted();
                 ui.text_input(&mut view.cmd_params)
                     .small()
                     .multiline(3)
                     .w_fill()
-                    .placeholder("每行一个参数：名称[:类型[:选项1|选项2]]\n类型 ∈ string/number/combo");
+                    .placeholder("每行一个参数：名称[:类型[:选项1|选项2]]\n类型可选：string / number / combo");
                 ui.checkbox(&mut view.cmd_favorite, "设为常用命令（显示在底部状态栏）");
                 ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
                     if ui.button("取消").clicked() {
@@ -662,7 +969,7 @@ fn render_command_manage(view: &mut DialogsView, state: &mut AppState, ui: &mut 
         // 行操作按钮较宽，640 才放得下（cpui 按钮比 gpui 的 xsmall 宽）
         ui.column().w_fill().gap(8.0).children(|ui| {
             if state.commands.is_empty() {
-                ui.text("暂无命令");
+                ui.text("暂无命令").muted();
             } else {
                 let rows: Vec<(usize, String, bool)> = state
                     .commands
@@ -674,17 +981,17 @@ fn render_command_manage(view: &mut DialogsView, state: &mut AppState, ui: &mut 
                     let Some(&(i, ref name, favorite)) = rows.get(row) else {
                         return;
                     };
+                    // 名称区吃满剩余宽度并截断，避免超长命令名把右侧操作按钮挤出去
                     ui.row()
                         .w_fill()
-                        .justify_between()
                         .items_center()
-                        .gap(4.0)
+                        .gap(8.0)
                         .children(|ui| {
-                            ui.row().gap(4.0).items_center().children(|ui| {
+                            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
                                 ui.text(if favorite { "★" } else { " " }).text_size(12.0);
-                                ui.text(name.clone()).text_size(13.0);
+                                ui.text(name.clone()).text_size(13.0).truncate();
                             });
-                            ui.row().gap(4.0).children(|ui| {
+                            ui.row().gap(6.0).children(|ui| {
                                 if ui.button("编辑").ghost().small().clicked() {
                                     open_command_edit(state, view, Some(i));
                                 }
@@ -703,7 +1010,9 @@ fn render_command_manage(view: &mut DialogsView, state: &mut AppState, ui: &mut 
                                     state.toggle_favorite(i);
                                 }
                                 if ui.button("删除").ghost().small().clicked() {
-                                    state.delete_command(i);
+                                    // 二次确认（AlertDialog 在 render 末尾统一声明）
+                                    view.confirm_delete = Some(i);
+                                    ui.open_dialog("delete_command");
                                 }
                             });
                         });

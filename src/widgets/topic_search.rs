@@ -169,10 +169,8 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
                     .placeholder("搜索 IP / 设备名 / 主题片段，空格分隔多个关键字")
                     .response();
                 // ↓/↑ 移动选中行（对齐原版搜索框方向键导航）
-                if ui.key_pressed_on(&input, cpui::Key::Down) {
-                    if !matched.is_empty() {
-                        selected = (selected + 1).min(matched.len() - 1);
-                    }
+                if ui.key_pressed_on(&input, cpui::Key::Down) && !matched.is_empty() {
+                    selected = (selected + 1).min(matched.len() - 1);
                 }
                 if ui.key_pressed_on(&input, cpui::Key::Up) {
                     selected = selected.saturating_sub(1);
@@ -267,15 +265,14 @@ pub fn open(ui: &mut Ui<'_>) {
 mod tests {
     // 注意：此处刻意不用 `use super::*`——glob 会把本文件的类型/derive 全部
     // 拉进测试作用域，与文件内其他 item 组合时会引爆 rustc 的 recursion limit。
-    use crate::discovery::{AgentApp, AgentInfo};
+    use crate::discovery::AgentInfo;
 
     fn agent(factory: &str, group: &str, device: &str) -> AgentInfo {
         AgentInfo {
             factory: factory.to_string(),
-            app: AgentApp::RsAgent,
             group: group.to_string(),
             device: device.to_string(),
-            topic: format!("{factory}/rs_agent/{group}/{device}"),
+            topic: format!("{factory}/py_agent/{group}/{device}"),
         }
     }
 
@@ -315,9 +312,9 @@ mod tests {
         assert_eq!(
             topics,
             [
-                "ha01/rs_agent/g2/c_10.0.0.3",
-                "ha03/rs_agent/g1/a_10.0.0.1",
-                "ha03/rs_agent/g1/b_10.0.0.2",
+                "ha01/py_agent/g2/c_10.0.0.3",
+                "ha03/py_agent/g1/a_10.0.0.1",
+                "ha03/py_agent/g1/b_10.0.0.2",
             ]
         );
         assert_eq!(entries[0].group_label, "g2");
@@ -331,7 +328,7 @@ mod tests {
             group_label: group.to_string(),
         };
         let entries = vec![
-            mk("ha01/rs_agent/g1/a_10.1.1.1", "ha01", "g1"),
+            mk("ha01/py_agent/g1/a_10.1.1.1", "ha01", "g1"),
             mk("ha03/py_agent/g2/b_10.2.2.2", "ha03", "g2"),
         ];
         // 空 query（含纯空白）→ 全部

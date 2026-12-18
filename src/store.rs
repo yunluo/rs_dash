@@ -31,15 +31,22 @@ pub fn save_topic_history(path: &Path, history: &[String]) -> anyhow::Result<()>
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubscribeConfig {
     pub subscribe_all: bool,
     pub subscribe_result: bool,
+    /// 订阅主题黑名单（MQTT 通配符模式；命中的消息不进日志/发现树/计数）
+    pub topic_blacklist: Vec<String>,
 }
 
 impl Default for SubscribeConfig {
     fn default() -> Self {
-        Self { subscribe_all: false, subscribe_result: true }
+        Self {
+            subscribe_all: false,
+            subscribe_result: true,
+            topic_blacklist: Vec::new(),
+        }
     }
 }
 
@@ -149,6 +156,89 @@ impl Settings {
     }
 }
 
+/// 窗口与界面状态（db/ui_state.json）：窗口位置/大小/最大化、日志字号、发布栏高度。
+///
+/// 窗口在最大化时只更新 `maximized`，不覆盖上次还原态的宽高与位置，
+/// 这样还原/下次启动仍回到最大化前的大小。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UiState {
+    pub width: f32,
+    pub height: f32,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub maximized: bool,
+    pub log_font_size: f32,
+    pub publish_height: Option<f32>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            width: 1200.0,
+            height: 800.0,
+            x: None,
+            y: None,
+            maximized: false,
+            log_font_size: 12.0,
+            publish_height: None,
+        }
+    }
+}
+
+impl UiState {
+    pub const MIN_WIDTH: f32 = 900.0;
+    pub const MIN_HEIGHT: f32 = 600.0;
+
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                log::warn!("ui_state.json 解析失败，使用默认窗口状态: {e}");
+                Self::default()
+            }),
+            _ => Self::default(),
+        }
+    }
+
+    /// 读回后校正异常值，防止损坏文件把窗口缩到不可用或参数越界。
+    pub fn sane(mut self) -> Self {
+        if !self.width.is_finite() {
+            self.width = 1200.0;
+        }
+        if !self.height.is_finite() {
+            self.height = 800.0;
+        }
+        self.width = self.width.clamp(Self::MIN_WIDTH, 10000.0);
+        self.height = self.height.clamp(Self::MIN_HEIGHT, 10000.0);
+        if !self.x.is_some_and(f32::is_finite) || !self.y.is_some_and(f32::is_finite) {
+            self.x = None;
+            self.y = None;
+        }
+        if !self.log_font_size.is_finite() {
+            self.log_font_size = 12.0;
+        }
+        self.log_font_size = self.log_font_size.clamp(8.0, 24.0);
+        if let Some(h) = self.publish_height {
+            if !h.is_finite() || h <= 0.0 {
+                self.publish_height = None;
+            }
+        }
+        self
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        // temp + rename 原子写（与 settings.json 同策略）
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
 /// 启动目录初始化：db/ log/ 必须存在（等价 mqtt_dash dir_init）
 pub fn dir_init() -> anyhow::Result<()> {
     std::fs::create_dir_all("db")?;
@@ -212,9 +302,33 @@ mod tests {
         let cfg = SubscribeConfig::load(&path);
         assert!(!cfg.subscribe_all);
         assert!(cfg.subscribe_result); // 对齐 mqtt_dash 运行值
-        SubscribeConfig { subscribe_all: true, subscribe_result: false }.save(&path).unwrap();
+        SubscribeConfig {
+            subscribe_all: true,
+            subscribe_result: false,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         let cfg = SubscribeConfig::load(&path);
         assert!(cfg.subscribe_all && !cfg.subscribe_result);
+        // 黑名单字段可持久化；旧文件缺该字段时向后兼容为空表
+        SubscribeConfig {
+            subscribe_all: false,
+            subscribe_result: true,
+            topic_blacklist: vec!["noise/#".into(), "a/b".into()],
+        }
+        .save(&path)
+        .unwrap();
+        let cfg = SubscribeConfig::load(&path);
+        assert_eq!(cfg.topic_blacklist, vec!["noise/#", "a/b"]);
+        std::fs::write(
+            &path,
+            r#"{"subscribe_all":true,"subscribe_result":false}"#,
+        )
+        .unwrap();
+        let legacy = SubscribeConfig::load(&path);
+        assert!(legacy.subscribe_all && !legacy.subscribe_result);
+        assert!(legacy.topic_blacklist.is_empty());
     }
 
     #[test]
@@ -224,9 +338,64 @@ mod tests {
         let path = dir.join("subscribe_config_overwrite.json");
         let _ = std::fs::remove_file(&path);
         SubscribeConfig::default().save(&path).unwrap();
-        SubscribeConfig { subscribe_all: true, subscribe_result: false }.save(&path).unwrap();
+        SubscribeConfig {
+            subscribe_all: true,
+            subscribe_result: false,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
         let cfg = SubscribeConfig::load(&path);
         assert!(cfg.subscribe_all && !cfg.subscribe_result);
+    }
+
+    #[test]
+    fn ui_state_roundtrip_compat_and_sane_clamps() {
+        let dir = std::env::temp_dir().join("rs_dash_test_store");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui_state.json");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(UiState::load(&path), UiState::default());
+
+        let s = UiState {
+            width: 1400.0,
+            height: 900.0,
+            x: Some(10.0),
+            y: Some(20.0),
+            maximized: true,
+            log_font_size: 16.0,
+            publish_height: Some(200.0),
+        };
+        s.save(&path).unwrap();
+        assert_eq!(UiState::load(&path), s);
+
+        // 旧文件缺字段 → serde(default)
+        std::fs::write(&path, r#"{"width":1000.0,"maximized":true}"#).unwrap();
+        let legacy = UiState::load(&path).sane();
+        assert_eq!(legacy.width, 1000.0);
+        assert_eq!(legacy.height, 800.0);
+        assert!(legacy.maximized);
+        assert_eq!(legacy.log_font_size, 12.0);
+
+        // 损坏文件 → 默认；异常数值被 sane() 校正
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(UiState::load(&path), UiState::default());
+        let clamped = UiState {
+            width: 100.0,
+            height: f32::NAN,
+            x: Some(f32::NAN),
+            y: None,
+            maximized: false,
+            log_font_size: 99.0,
+            publish_height: Some(-1.0),
+        }
+        .sane();
+        assert_eq!(clamped.width, UiState::MIN_WIDTH);
+        assert_eq!(clamped.height, 800.0);
+        assert_eq!(clamped.x, None);
+        assert_eq!(clamped.log_font_size, 24.0);
+        assert_eq!(clamped.publish_height, None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

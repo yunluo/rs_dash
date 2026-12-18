@@ -1,25 +1,28 @@
 //! 左侧「快捷命令」面板：命令列表（不含收藏，收藏在状态栏「常用」菜单）+ 添加/管理入口。
 //!
 //! 照搬原 gpui 版布局：标题行 → 虚拟列表（选中高亮、悬停底色、带参数的命令右侧带 ⚙）
-//! → 空态提示 → 底部「+ 添加」「⚙ 管理」两个小按钮。
+//! → 空态提示 → 底部「添加」「管理」两个小按钮。
 
 use crate::state::AppState;
-use cpui::{Style, Ui};
+use cpui::{IconName, Style, Ui};
 
+#[derive(Default)]
 pub struct CommandPanelView {
     /// 选中的命令（命令列表下标）
     pub selected: Option<usize>,
 }
 
-impl Default for CommandPanelView {
-    fn default() -> Self {
-        Self { selected: None }
-    }
-}
-
 impl CommandPanelView {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+/// 拆出「名称 - 描述」两段，便于名称主色、描述次要色分层显示。
+fn split_command_name(name: &str) -> (&str, &str) {
+    match name.split_once(" - ") {
+        Some((n, d)) => (n, d),
+        None => (name, ""),
     }
 }
 
@@ -32,17 +35,22 @@ pub fn render(
     let t = ui.theme();
     let muted = t.muted_foreground;
     let surface = t.surface;
-    let hover_bg = t.muted;
-    let sel_bg = t.accent;
-    let sel_fg = t.accent_foreground;
+    let hover_bg = surface.mix(t.foreground, 0.07);
+    let sel_bg = t.selection;
+    let sel_fg = t.foreground;
+    let accent = t.accent;
+    let border = t.border;
 
-    // 可见命令行：(命令下标, 名称, 是否带参数)
-    let visible: Vec<(usize, String, bool)> = state
+    // 可见命令行：(命令下标, 名称, 描述, 是否带参数)
+    let visible: Vec<(usize, String, String, bool)> = state
         .commands
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.favorite) // 常用命令不在此展示，转到状态栏「常用」菜单
-        .map(|(i, c)| (i, c.name.clone(), !c.params.is_empty()))
+        .map(|(i, c)| {
+            let (name, desc) = split_command_name(&c.name);
+            (i, name.to_string(), desc.to_string(), !c.params.is_empty())
+        })
         .collect();
 
     let selected = view.selected;
@@ -57,38 +65,53 @@ pub fn render(
                 .py(4.0)
                 .items_center()
                 .children(|ui| {
-                    ui.text("快捷命令").text_size(13.0);
+                    ui.text("快捷命令")
+                        .text_sm()
+                        .font_medium()
+                        .text_color(muted);
                 });
+            ui.container(Style::row().w_fill().h(1.0).bg(border));
             ui.list(visible.len())
                 .row_height(26.0)
                 .h_fill()
                 .show(|ui, row| {
-                    let Some(&(master_ix, ref name, has_params)) = visible.get(row) else {
+                    let Some(&(master_ix, ref name, ref desc, has_params)) = visible.get(row) else {
                         return;
                     };
                     let is_sel = selected == Some(master_ix);
                     let fg = if is_sel { sel_fg } else { t.foreground };
+                    let desc_fg = if is_sel { sel_fg } else { muted };
                     let (_, resp) = ui
                         .row()
                         .w_fill()
                         .px(8.0)
                         .py(4.0)
-                        .gap(4.0)
+                        .gap(6.0)
                         .items_center()
                         .when(is_sel, |r| r.bg(sel_bg))
                         // 悬停不能盖掉选中态：否则鼠标停在刚点的那一行上，
                         // 选中底色被悬停底色覆盖，看起来像没选中
                         .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                         .children_with_response(|ui| {
-                            // 选中标记条：常驻可见，悬停时也不会消失
+                            // 选中标记条：方角、主色；未选中行留白占位保持文字左对齐
                             ui.container(
                                 Style::row()
                                     .w(3.0)
                                     .h(16.0)
-                                    .rounded(2.0)
-                                    .when(is_sel, |s| s.bg(sel_fg)),
+                                    .when(is_sel, |s| s.bg(accent)),
                             );
-                            ui.text(name.clone()).text_size(13.0).text_color(fg);
+                            ui.row().w_fill().gap(6.0).items_center().children(|ui| {
+                                ui.text(name.clone())
+                                    .text_size(13.0)
+                                    .text_color(fg)
+                                    .truncate();
+                                if !desc.is_empty() {
+                                    ui.text(desc.clone())
+                                        .text_sm()
+                                        .text_color(desc_fg)
+                                        .truncate();
+                                }
+                            });
                             if has_params {
                                 ui.text("⚙").text_size(10.0).text_color(muted);
                             }
@@ -103,16 +126,31 @@ pub fn render(
             if visible.is_empty() {
                 ui.text("暂无命令").text_size(12.0).text_color(muted);
             }
+            ui.container(Style::row().w_fill().h(1.0).bg(border));
             ui.row()
                 .w_fill()
                 .px(8.0)
                 .py(4.0)
-                .gap(4.0)
+                .gap(8.0)
                 .children(|ui| {
-                    if ui.button("+ 添加").ghost().small().clicked() {
-                        ui.open_dialog("command_edit");
+                    if ui
+                        .button("添加")
+                        .icon(IconName::Plus)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        // 走 pending_open（下一帧打开），不能在本帧直接 open_dialog：
+                        // 同一帧的点击会被新弹窗遮罩判定为「点了遮罩」，弹窗一帧即关
+                        crate::widgets::dialogs::open_command_edit(state, dialogs, None);
                     }
-                    if ui.button("⚙ 管理").ghost().small().clicked() {
+                    if ui
+                        .button("管理")
+                        .icon(IconName::Gear)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
                         dialogs.pending_open = Some("command_manage");
                     }
                 });

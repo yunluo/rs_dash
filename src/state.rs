@@ -102,6 +102,8 @@ pub struct AppState {
     pub payload_history: Vec<String>,
     pub subscribe_all: bool,
     pub subscribe_result: bool,
+    /// 订阅主题黑名单（MQTT 通配符模式；命中消息忽略，持久化在 subscribe_config.json）
+    pub topic_blacklist: Vec<String>,
     pub subscriptions: Vec<String>,
     /// 自动订阅的 `{topic}/result`（最旧在前）；与手动订阅分开记录，
     /// LRU 淘汰时只退订自己加的，不动用户手动订阅的主题。
@@ -146,6 +148,7 @@ impl AppState {
             payload_history: Vec::new(),
             subscribe_all,
             subscribe_result,
+            topic_blacklist: Vec::new(),
             subscriptions: Vec::new(),
             auto_result_subs: Vec::new(),
             current_theme: String::new(),

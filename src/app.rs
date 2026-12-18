@@ -35,12 +35,20 @@ pub struct RootApp {
     pub dialogs: dialogs::DialogsView,
     /// 当前生效的主题名（切换时先记在这里，下一帧统一应用）
     pub applied_theme: String,
+    /// 发布栏高度（消息日志与发布栏之间的分隔条拖动结果；0=尚未初始化）
+    publish_height: f32,
     /// 后台事件（MQTT / 软件 ID 清单）→ UI 的原始通道
     events: Option<async_channel::Receiver<MqttEvent>>,
     /// 事件桥线程 → UI 的批次通道
     batches: Option<Receiver<Vec<MqttEvent>>>,
     bridge_started: bool,
     fullscreen: bool,
+    /// 最近一次写盘的窗口/界面状态（db/ui_state.json）
+    last_saved_ui: crate::store::UiState,
+    /// 上次检查/写盘时间（节流到约 1s 一次）
+    last_save_at: Option<std::time::Instant>,
+    /// 启动时恢复的最大化状态，首帧应用一次
+    pending_maximized: bool,
 }
 
 impl RootApp {
@@ -59,10 +67,101 @@ impl RootApp {
             search: topic_search::TopicSearchView::new(),
             dialogs: dialogs::DialogsView::default(),
             applied_theme: String::new(),
+            publish_height: 0.0,
             events: Some(events),
             batches: None,
             bridge_started: false,
             fullscreen: false,
+            last_saved_ui: crate::store::UiState::default(),
+            last_save_at: None,
+            pending_maximized: false,
+        }
+    }
+
+    /// 恢复上次保存的窗口/界面状态（main 启动时调用）
+    pub fn restore_ui_state(&mut self, state: crate::store::UiState) {
+        self.log.font_size = state.log_font_size;
+        self.publish_height = state.publish_height.unwrap_or(0.0);
+        self.pending_maximized = state.maximized;
+        self.last_saved_ui = state;
+    }
+
+    /// 采集当前窗口/界面状态；最大化时保留上次还原态的宽高与位置
+    fn capture_ui_state(&self, ui: &Ui<'_>) -> crate::store::UiState {
+        let (w, h) = ui.window_size();
+        let maximized = ui.window_maximized();
+        let mut saved = self.last_saved_ui.clone();
+        if !maximized {
+            if w.is_finite() && w >= 1.0 {
+                saved.width = w.clamp(crate::store::UiState::MIN_WIDTH, 10000.0);
+            }
+            if h.is_finite() && h >= 1.0 {
+                saved.height = h.clamp(crate::store::UiState::MIN_HEIGHT, 10000.0);
+            }
+            if let Some((x, y)) = ui.window_position() {
+                if x.is_finite() && y.is_finite() {
+                    saved.x = Some(x);
+                    saved.y = Some(y);
+                }
+            }
+        }
+        saved.maximized = maximized;
+        saved.log_font_size = self.log.font_size.clamp(8.0, 24.0);
+        saved.publish_height = (self.publish_height > 0.0).then_some(self.publish_height);
+        saved
+    }
+
+    fn save_ui_state_now(&mut self, ui: &Ui<'_>) {
+        let state = self.capture_ui_state(ui);
+        if state != self.last_saved_ui {
+            if let Err(e) = state.save(std::path::Path::new("db/ui_state.json")) {
+                log::warn!("保存窗口状态失败: {e}");
+            } else {
+                self.last_saved_ui = state;
+            }
+        }
+    }
+
+    /// 空闲每秒一帧时检查一次，有变化才写盘（拖动/缩放期间也不会频繁落盘）
+    fn maybe_save_ui_state(&mut self, ui: &Ui<'_>) {
+        let now = std::time::Instant::now();
+        match self.last_save_at {
+            None => {
+                self.last_save_at = Some(now);
+                return;
+            }
+            Some(t) if now.duration_since(t) < std::time::Duration::from_secs(1) => return,
+            _ => {}
+        }
+        self.last_save_at = Some(now);
+        self.save_ui_state_now(ui);
+    }
+
+    /// 把发布/重发提示转成对话框层状态（由 dialogs::render 每帧声明）
+    fn route_publish_notice(&mut self, notice: publish_bar::PublishNotice) {
+        use publish_bar::PublishNotice as N;
+        match notice {
+            N::EmptyTopic => {
+                self.dialogs.publish_notice =
+                    Some(("提示".to_string(), "请输入要发布的主题".to_string()));
+                self.dialogs.pending_open = Some("publish_failed");
+            }
+            N::EmptyPayload => {
+                self.dialogs.publish_notice =
+                    Some(("提示".to_string(), "请输入要发送的消息内容".to_string()));
+                self.dialogs.pending_open = Some("publish_failed");
+            }
+            N::NotConnected => {
+                self.dialogs.publish_notice = Some((
+                    "发布失败".to_string(),
+                    "未连接到 Broker，请先在「连接 → MQTT 连接」建立连接".to_string(),
+                ));
+                self.dialogs.pending_open = Some("publish_failed");
+            }
+            N::BlockedDelete(target) => {
+                self.dialogs.blocked_delete = Some(target);
+                self.dialogs.pending_open = Some("blocked_delete");
+            }
         }
     }
 
@@ -122,7 +221,9 @@ impl RootApp {
                 state.port = port;
                 state.client_id = client_id;
                 state.started_at = Some(std::time::Instant::now());
-                state.discovery.clear();
+                // 连接成功后 worker 会自动广播 cmd:hello：清空旧树并把各厂别 hello
+                // 响应标记为自动探测（响应入发现树但不刷消息日志）
+                state.discovery.begin_auto_probe();
             }
             MqttEvent::Disconnected => {
                 state.conn = crate::state::ConnState::Disconnected;
@@ -130,11 +231,16 @@ impl RootApp {
                 state.discovery.clear();
             }
             MqttEvent::Message { topic, payload } => {
-                if !state.echo.suppressed(&topic, &payload) {
+                // 订阅主题黑名单：命中即整条忽略（不进日志/发现树/计数/截图捕获）
+                if crate::blacklist::is_blocked(&state.topic_blacklist, &topic) {
+                    return;
+                }
+                let effect = state.discovery.on_message(&topic, &payload);
+                if effect.added {
+                    log::info!("发现设备: {topic}");
+                }
+                if !effect.suppressed && !state.echo.suppressed(&topic, &payload) {
                     state.push_entry(topic.clone(), payload.clone(), false);
-                    if state.discovery.on_message(&topic, &payload) {
-                        log::info!("发现设备: {topic}");
-                    }
                 }
                 // 截图回包捕获（独立机台 5 段主题 + 固定前缀）
                 if let Some(url) = crate::state::extract_screen_url(
@@ -170,12 +276,13 @@ impl RootApp {
         ui.row()
             .w_fill()
             .h(34.0)
-            .px(12.0)
+            // 标题文字左侧留白；右侧不留白，让最小化/最大化/关闭按钮贴到窗口右边缘
+            .pl(12.0)
             .items_center()
             .bg(t.surface)
             .drag_window()
             .children(|ui| {
-                ui.text("MQTT智能化客户端");
+                ui.text("MQTT 智能化客户端").font_medium();
                 ui.spacer();
                 // 最小化
                 let (_, btn) = ui
@@ -228,6 +335,7 @@ impl RootApp {
                     });
                 ui.tooltip(&btn, "关闭");
                 if btn.clicked() {
+                    self.save_ui_state_now(ui);
                     ui.close_window();
                 }
             });
@@ -243,13 +351,17 @@ impl RootApp {
                 ui.menu_separator();
                 ui.submenu("主题").children(|ui| {
                     let current = self.state.current_theme.clone();
+                    let mut last_dark: Option<bool> = None;
                     for name in crate::theme::theme_names() {
-                        let label = if name == current {
-                            format!("✓ {name}")
-                        } else {
-                            name.to_string()
-                        };
-                        if ui.menu_item(label).checked(name == current).clicked() {
+                        let dark = crate::theme::is_dark(name);
+                        if last_dark != Some(dark) {
+                            ui.menu_label(if dark { "暗色" } else { "亮色" });
+                            last_dark = Some(dark);
+                        }
+                        // 固定勾选列宽（✓ 与空格占位），保证未选中项文字基本对齐。
+                        // 不用 `.checked()`：cpui 里它是开关语义，选完不会收起菜单。
+                        let mark = if name == current { "✓ " } else { "    " };
+                        if ui.menu_item(format!("{mark}{name}")).clicked() {
                             // 只记下选择，主题在下一帧统一应用：
                             // 在菜单项的点击回调里直接换主题会让弹层重排，
                             // 点击状态被重复消费，连锁切到相邻的主题。
@@ -264,14 +376,19 @@ impl RootApp {
                 });
                 ui.menu_separator();
                 if ui.menu_item("退出软件").clicked() {
+                    self.save_ui_state_now(ui);
                     ui.quit();
                 }
             });
             ui.menu("连接").children(|ui| {
-                if ui.menu_item("MQTT连接").clicked() {
+                if ui.menu_item("MQTT 连接").clicked() {
                     dialogs::open_connect(&self.state, &mut self.dialogs);
                 }
-                if ui.menu_item("断开连接").clicked() {
+                if ui
+                    .menu_item("断开连接")
+                    .disabled(self.state.conn != crate::state::ConnState::Connected)
+                    .clicked()
+                {
                     self.mqtt.disconnect();
                     self.state.conn = crate::state::ConnState::Disconnected;
                     self.state.started_at = None;
@@ -283,10 +400,17 @@ impl RootApp {
             });
             ui.menu("工具").children(|ui| {
                 if ui.menu_item("主题发现").clicked() {
+                    // 重新探测：清空旧树（下线的设备不再残留）并抑制本轮自动 hello 响应
+                    if self.state.conn == crate::state::ConnState::Connected {
+                        self.state.discovery.begin_auto_probe();
+                    }
                     self.mqtt.rediscover();
                 }
                 if ui.menu_item("搜索主题").clicked() {
                     topic_search::open(ui);
+                }
+                if ui.menu_item("导出数据").clicked() {
+                    dialogs::open_export(&mut self.dialogs);
                 }
                 if ui.menu_item("全屏显示").clicked() {
                     self.fullscreen = true;
@@ -303,6 +427,11 @@ impl RootApp {
 
 impl App for RootApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 恢复上次最大化状态：Options 没有 maximized 字段，首帧补一次
+        if self.pending_maximized {
+            self.pending_maximized = false;
+            ui.set_window_maximized(true);
+        }
         // 主题切换：菜单里只记录选择，这里统一应用（避免在弹层里换主题导致连锁）
         if !self.state.current_theme.is_empty() && self.state.current_theme != self.applied_theme {
             let applied = crate::theme::apply_named(&self.state.current_theme, ui);
@@ -340,12 +469,66 @@ impl App for RootApp {
                 });
                 ui.container(cpui::Style::row().w(1.0).h_fill().bg(t.border));
             });
-            // 右侧：日志 + 发布栏
+            // 右侧：消息日志 + 发布栏，中间是可上下拖动的分隔条
             ui.column().w_fill().h_fill().children(|ui| {
-                message_log::render(&mut self.log, &mut self.state, ui);
-                publish_bar::render(&mut self.publish, &mut self.state, &mut self.mqtt, ui);
+                // 与 title_bar / menu_bar / status_bar 一致的外框高度
+                const TITLE_BAR_H: f32 = 34.0;
+                // cpui menu_bar：上下内边距 2×2 + 24px 控件行 + 1px 底线
+                const MENU_BAR_H: f32 = 29.0;
+                // 与 cpui resizable 的拖动条高度一致（1px 线 + 上下各 2px 抓取区）
+                const SPLIT_HANDLE_H: f32 = 5.0;
+
+                let (win_w, win_h) = ui.window_size();
+                let total_h =
+                    (win_h - TITLE_BAR_H - MENU_BAR_H - status_bar::height(win_w)).max(0.0);
+                let publish_min = publish_bar::min_height(ui);
+                if self.publish_height <= 0.0 {
+                    // 首次进入按 4 行载荷的完整高度显示
+                    self.publish_height = publish_min;
+                }
+                // 发布栏最小不低于 4 行内容；最大给消息日志留出同样大小的最小高度
+                let publish_max = (total_h - SPLIT_HANDLE_H - publish_min).max(publish_min);
+                self.publish_height = self.publish_height.clamp(publish_min, publish_max);
+                let publish_h = self.publish_height;
+                let mut log_h = total_h - SPLIT_HANDLE_H - publish_h;
+                let before = log_h;
+                let rest = ui
+                    .resizable(&mut log_h)
+                    .vertical()
+                    .min(publish_min)
+                    .first(|ui| {
+                        message_log::render(
+                            &mut self.log,
+                            &mut self.state,
+                            &mut self.mqtt,
+                            ui,
+                        );
+                    });
+                rest.second(|ui| {
+                    publish_bar::render(
+                        &mut self.publish,
+                        &mut self.state,
+                        &mut self.mqtt,
+                        publish_h,
+                        ui,
+                    );
+                });
+                // 拖动改变的是日志高度，换算回发布栏高度存起来
+                if (log_h - before).abs() > 0.01 {
+                    self.publish_height = total_h - SPLIT_HANDLE_H - log_h;
+                }
             });
         });
+
+        // 发布/重发被校验拦截（空主题、空内容、未连接、delete_file 受保护）：
+        // 转交对话框层弹窗提示。必须在 dialogs::render 之前，它会在本帧顶部
+        // 统一 open_dialog 并每帧声明。
+        if let Some(notice) = self.publish.pending_notice.take() {
+            self.route_publish_notice(notice);
+        }
+        if let Some(notice) = self.log.pending_notice.take() {
+            self.route_publish_notice(notice);
+        }
 
         status_bar::render(
             &mut self.status,
@@ -357,10 +540,20 @@ impl App for RootApp {
         // 对话框（内容仅在打开时构建）
         dialogs::render(&mut self.dialogs, &mut self.state, &mut self.mqtt, ui);
         topic_search::render(&mut self.search, &mut self.state, ui);
+
+        // 窗口位置/大小/最大化、日志字号、发布栏高度：约 1s 检查一次，变化才写盘
+        self.maybe_save_ui_state(ui);
     }
 
     /// Waker 唤醒时先跑这里：取走后台事件，然后才画帧。
     fn update(&mut self, app: &mut AppControl<'_>) {
+        // 窗口全部关闭后退出事件循环。这是 App::update 默认实现的语义，这里覆写了
+        // 就必须自己保留：点标题栏 ❌ 走的是 close_window（只删窗口），漏掉这条会
+        // 出现「界面消失但 rs_dash.exe 残留」。
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
         self.ensure_bridge(app);
         self.drain_events();
     }
