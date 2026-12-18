@@ -301,7 +301,13 @@ impl RootApp {
             .bg(t.surface)
             .drag_window()
             .children(|ui| {
-                ui.text("MQTT 智能化客户端").font_medium();
+                // 品牌 Logo + 产品名
+                ui.row().gap(8.0).items_center().children(|ui| {
+                    if let Some(logo) = crate::logo::bitmap() {
+                        ui.image(logo).size(20.0, 20.0).alt("rs_dash Logo");
+                    }
+                    ui.text("MQTT 智能化客户端").font_medium();
+                });
                 ui.spacer();
                 // 最小化
                 let (_, btn) = ui

@@ -833,16 +833,20 @@ fn render_about(view: &mut DialogsView, state: &AppState, ui: &mut Ui<'_>) {
                     .border(1.0, t.border),
             )
             .children(|ui| {
-                ui.row()
-                    .w(44.0)
-                    .h(44.0)
-                    .center()
-                    .bg(t.accent)
-                    .children(|ui| {
-                        ui.icon(IconName::Info)
-                            .size(24.0)
-                            .text_color(t.accent_foreground);
-                    });
+                if let Some(logo) = crate::logo::bitmap() {
+                    ui.image(logo).size(44.0, 44.0).alt("rs_dash Logo");
+                } else {
+                    ui.row()
+                        .w(44.0)
+                        .h(44.0)
+                        .center()
+                        .bg(t.accent)
+                        .children(|ui| {
+                            ui.icon(IconName::Info)
+                                .size(24.0)
+                                .text_color(t.accent_foreground);
+                        });
+                }
                 ui.column().w_fill().gap(2.0).children(|ui| {
                     ui.text("MQTT 智能化客户端").text_size(16.0).font_bold();
                     ui.text("rs_dash · Rust 原生桌面运维面板")

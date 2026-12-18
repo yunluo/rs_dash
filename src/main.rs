@@ -11,6 +11,7 @@ mod discovery;
 mod echo_filter;
 mod export;
 mod ftp;
+mod logo;
 mod logger;
 mod mqtt_worker;
 mod single_instance;
