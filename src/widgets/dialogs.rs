@@ -6,7 +6,7 @@
 use crate::bridge::{gen_client_id, ConnParams, MqttHandle};
 use crate::commands::{substitute, Command, ParamKind};
 use crate::state::{AppState, ConnState, DraftFill};
-use cpui::{FileDialogOutcome, Ui};
+use cpui::{FileDialogOutcome, IconName, Style, Tone, Ui};
 use std::collections::HashMap;
 
 // 连接缺省凭据（用户要求保持硬编码；服务器/端口/心跳已改为「工具 → 设置」录入，
@@ -78,6 +78,9 @@ pub struct DialogsView {
     pub blocked_delete: Option<String>,
     /// 发布/重发被拦截或校验失败的提示（dialog "publish_failed"：标题, 文案）
     pub publish_notice: Option<(String, String)>,
+    // —— 关于 ——
+    /// 本次打开期间是否已点击「复制诊断信息」
+    pub about_copied: bool,
 }
 
 /// 一行「标签 + 输入框」，返回输入框的结果（回车提交等）。
@@ -173,8 +176,9 @@ pub fn open_subscribe(view: &mut DialogsView) {
     view.pending_open = Some("subscribe");
 }
 
-/// 关于对话框（对齐 mqtt_dash AboutDialog 的信息结构）
+/// 关于对话框（对齐 mqtt_dash AboutDialog 的信息结构，并补充运行信息与诊断复制）
 pub fn open_about(view: &mut DialogsView) {
+    view.about_copied = false;
     view.pending_open = Some("about");
 }
 
@@ -260,7 +264,7 @@ pub fn render(view: &mut DialogsView, state: &mut AppState, mqtt: &mut MqttHandl
     render_connect(view, state, mqtt, ui);
     render_subscribe(view, state, mqtt, ui);
     render_export(view, state, ui);
-    render_about(ui);
+    render_about(view, state, ui);
     render_command_manage(view, state, ui);
     render_param(view, state, ui);
     render_command_edit(view, state, ui);
@@ -802,20 +806,180 @@ fn render_export(view: &mut DialogsView, state: &AppState, ui: &mut Ui<'_>) {
     }
 }
 
-/// 关于对话框
-fn render_about(ui: &mut Ui<'_>) {
+/// 「关于」里的运行信息指标（上方小标签 + 下方值）
+fn about_metric(ui: &mut Ui<'_>, label: &str, value: String) {
+    let t = ui.theme();
+    ui.column().w_fill().gap(2.0).children(|ui| {
+        ui.text(label).text_size(11.0).text_color(t.muted_foreground);
+        ui.text(value).text_size(13.0).font_medium().truncate();
+    });
+}
+
+/// 「关于 → 快捷使用」里的一条说明
+fn about_tip(ui: &mut Ui<'_>, title: &str, text: &str) {
+    let t = ui.theme();
+    ui.row().w_fill().gap(6.0).items_start().children(|ui| {
+        ui.text("•").w(8.0).text_size(12.0).text_color(t.accent);
+        ui.text(title).w(66.0).text_size(12.0).font_medium();
+        ui.text(text)
+            .text_size(12.0)
+            .text_color(t.muted_foreground)
+            .w_fill();
+    });
+}
+
+/// 连接状态简述（关于/诊断共用）
+fn about_conn_text(state: &AppState) -> String {
+    match state.conn {
+        ConnState::Connected if !state.host.is_empty() => {
+            format!("已连接 {}:{}", state.host, state.port)
+        }
+        ConnState::Connected => "已连接".to_string(),
+        ConnState::Connecting => "连接中".to_string(),
+        ConnState::Disconnected => "未连接".to_string(),
+    }
+}
+
+/// 「复制诊断信息」写入剪贴板的文本
+fn about_diagnostic_text(state: &AppState) -> String {
+    let fav = state.commands.iter().filter(|c| c.favorite).count();
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "-".to_string());
+    format!(
+        "rs_dash {}\n主题: {}\n连接: {}\n快捷命令: {} 条（收藏 {} 条）\n主题黑名单: {} 条\n工作目录: {}",
+        crate::version::APP_VERSION,
+        state.current_theme,
+        about_conn_text(state),
+        state.commands.len(),
+        fav,
+        state.topic_blacklist.len(),
+        cwd
+    )
+}
+
+/// 关于对话框：产品信息 + 运行信息 + 快捷使用 + 复制诊断信息
+fn render_about(view: &mut DialogsView, state: &AppState, ui: &mut Ui<'_>) {
+    let mut copy_diag = false;
     ui.dialog("about").title("关于软件").children(|ui| {
-        ui.column().w_fill().gap(8.0).children(|ui| {
-            ui.text("MQTT 智能化客户端");
-            ui.text(format!("版本 {}", crate::version::APP_VERSION)).muted();
-            ui.text("基于 cpui 的原生桌面客户端").muted();
-            ui.row().w_fill().justify_end().children(|ui| {
-                if ui.button("关闭").clicked() {
+        let t = ui.theme();
+        let muted = t.muted_foreground;
+        ui.column().w_fill().gap(12.0).children(|ui| {
+            // 头部：图标 + 产品名/副标题 + 版本徽章
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .gap(12.0)
+                    .p(12.0)
+                    .items_center()
+                    .bg(t.muted)
+                    .border(1.0, t.border),
+            )
+            .children(|ui| {
+                ui.row()
+                    .w(44.0)
+                    .h(44.0)
+                    .center()
+                    .bg(t.accent)
+                    .children(|ui| {
+                        ui.icon(IconName::Info)
+                            .size(24.0)
+                            .text_color(t.accent_foreground);
+                    });
+                ui.column().w_fill().gap(2.0).children(|ui| {
+                    ui.text("MQTT 智能化客户端").text_size(16.0).font_bold();
+                    ui.text("rs_dash · Rust 原生桌面运维面板")
+                        .text_size(12.0)
+                        .text_color(muted);
+                });
+                ui.badge(format!("v{}", crate::version::APP_VERSION))
+                    .tone(Tone::Accent);
+            });
+
+            // 运行信息（动态数据）
+            ui.text("运行信息")
+                .text_size(12.0)
+                .font_medium()
+                .text_color(muted);
+            let fav = state.commands.iter().filter(|c| c.favorite).count();
+            let conn = about_conn_text(state);
+            let cwd = std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "-".to_string());
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .gap(10.0)
+                    .p(10.0)
+                    .bg(t.background)
+                    .border(1.0, t.border),
+            )
+            .children(|ui| {
+                ui.row().w_fill().gap(16.0).children(|ui| {
+                    about_metric(ui, "当前主题", state.current_theme.clone());
+                    about_metric(ui, "连接状态", conn.clone());
+                });
+                ui.row().w_fill().gap(16.0).children(|ui| {
+                    about_metric(
+                        ui,
+                        "快捷命令",
+                        format!("{} 条（收藏 {} 条）", state.commands.len(), fav),
+                    );
+                    about_metric(
+                        ui,
+                        "主题黑名单",
+                        format!("{} 条", state.topic_blacklist.len()),
+                    );
+                });
+                ui.column().w_fill().gap(2.0).children(|ui| {
+                    ui.text("工作目录").text_size(11.0).text_color(muted);
+                    ui.text(cwd).text_size(11.0).mono().truncate();
+                });
+            });
+
+            // 快捷使用（对齐原版 AboutDialog 的信息结构，按当前界面更新）
+            ui.text("快捷使用")
+                .text_size(12.0)
+                .font_medium()
+                .text_color(muted);
+            ui.column().w_fill().gap(4.0).children(|ui| {
+                about_tip(ui, "连接", "菜单「连接 → MQTT 连接」，配置后回车确认");
+                about_tip(ui, "发布", "输入主题和消息，回车发布，Ctrl+Enter 换行");
+                about_tip(ui, "快捷命令", "左侧双击执行，带参命令会弹参数框");
+                about_tip(ui, "主题发现", "「工具 → 主题发现」，状态栏「主题」查看设备");
+                about_tip(ui, "主题黑名单", "订阅管理或日志右键拉黑，命中消息自动忽略");
+                about_tip(ui, "导出数据", "「工具 → 导出数据」，支持 JSON / CSV");
+                about_tip(ui, "主题切换", "菜单「程式 → 主题」，内置 9 套配色");
+                about_tip(ui, "快捷键", "Ctrl+F 日志 · Ctrl+Shift+F 主题 · F11 全屏");
+            });
+
+            // 底部操作区
+            ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                if ui
+                    .button(if view.about_copied {
+                        "已复制诊断信息"
+                    } else {
+                        "复制诊断信息"
+                    })
+                    .outline()
+                    .small()
+                    .tooltip("复制版本、主题、连接、计数与工作目录到剪贴板")
+                    .clicked()
+                {
+                    copy_diag = true;
+                }
+                ui.spacer();
+                if ui.button("关闭").primary().clicked() {
                     ui.close_dialog("about");
                 }
             });
         });
     });
+    if copy_diag {
+        ui.copy_text(about_diagnostic_text(state));
+        view.about_copied = true;
+        log::info!("已复制诊断信息");
+    }
 }
 
 /// 参数设置对话框

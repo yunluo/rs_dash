@@ -214,7 +214,11 @@ async fn poll_loop(
                     .await;
             }
             Ok(Event::Incoming(Packet::Publish(pkt))) => {
-                let payload = String::from_utf8_lossy(&pkt.payload).into_owned();
+                // 入队前按显示上限截断：有界事件通道（1024）里不会堆积超大 payload，
+                // UI 侧 truncate_payload 幂等，不会再重复截断/重复标注。
+                let payload = crate::state::truncate_payload(
+                    String::from_utf8_lossy(&pkt.payload).into_owned(),
+                );
                 let _ = ev_tx
                     .send(MqttEvent::Message {
                         topic: pkt.topic,

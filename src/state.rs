@@ -10,11 +10,24 @@ pub const MAX_PAYLOAD_HISTORY: usize = 50;
 /// 单条消息 payload 字节上限：entries 虽有 5000 条上限，但不限字节时
 /// 几条超大 payload（如误订阅到文件/图片主题）就能占掉数 GB 且永久驻留。
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// 消息历史 payload 总字节预算：5000 条 × 64KB 最坏可达 320MB，超过预算时
+/// 提前淘汰最旧消息（典型小消息 5000 条仅几百 KB，不受影响）。
+pub const MAX_TOTAL_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// 截断尾注前缀（幂等判断用）
+const TRUNCATED_PREFIX: &str = "\n…[已截断，原始 ";
 
 /// 超长 payload 截断到字符边界，并标注原始长度。
-fn truncate_payload(payload: String) -> String {
+///
+/// worker 入队前会先调用一次（避免事件通道里堆积超大 payload），这里对已带
+/// 截断尾注的输入原样返回，保证二次调用幂等、不会破坏尾注。
+pub fn truncate_payload(payload: String) -> String {
     if payload.len() <= MAX_PAYLOAD_BYTES {
         return payload;
+    }
+    if let Some(idx) = payload.rfind(TRUNCATED_PREFIX) {
+        if payload.ends_with(']') && payload.len() - idx <= 80 {
+            return payload;
+        }
     }
     let original_len = payload.len();
     let mut end = MAX_PAYLOAD_BYTES;
@@ -85,6 +98,8 @@ pub struct AppState {
     pub last_conn: Option<ConnParams>,
 
     pub entries: VecDeque<MsgEntry>,
+    /// entries 中 payload 的当前总字节数（受 MAX_TOTAL_PAYLOAD_BYTES 约束）
+    payload_bytes: usize,
     pub next_id: u64,
     pub stats_recv: u64,
     pub stats_sent: u64,
@@ -134,6 +149,7 @@ impl AppState {
             client_id: String::new(),
             last_conn: None,
             entries: VecDeque::new(),
+            payload_bytes: 0,
             next_id: 0,
             stats_recv: 0,
             stats_sent: 0,
@@ -221,6 +237,7 @@ impl AppState {
         let payload = truncate_payload(payload);
         let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.next_id += 1;
+        self.payload_bytes += payload.len();
         self.entries.push_back(MsgEntry {
             id: self.next_id,
             time,
@@ -234,9 +251,22 @@ impl AppState {
             self.stats_recv += 1;
             self.rate.push_back(Instant::now());
         }
-        while self.entries.len() > MAX_LOG {
-            self.entries.pop_front();
+        while self.entries.len() > MAX_LOG
+            || (self.payload_bytes > MAX_TOTAL_PAYLOAD_BYTES && self.entries.len() > 1)
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.payload_bytes = self.payload_bytes.saturating_sub(old.payload.len());
+            } else {
+                break;
+            }
         }
+    }
+
+    /// 清空消息历史并释放已占用的容量（工具栏「清空日志」）。
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.payload_bytes = 0;
     }
 
     pub fn prune_rate(&mut self) {
@@ -342,6 +372,33 @@ mod tests {
         let mut s2 = AppState::new_for_test();
         s2.rate.push_back(std::time::Instant::now());
         assert_eq!(s2.rate_per_sec(), 0.2); // 1/5=0.2，不再是整数除法下的恒 0
+    }
+
+    #[test]
+    fn payload_budget_evicts_oldest_when_oversized() {
+        let mut s = AppState::new_for_test();
+        // 每条 8KB：超过 16MB 预算后应提前淘汰最旧消息（而不是等攒满 5000 条）
+        let big = "a".repeat(8 * 1024);
+        for i in 0..3000 {
+            s.push_entry(format!("t/{i}"), big.clone(), false);
+        }
+        let max_entries = MAX_TOTAL_PAYLOAD_BYTES / (8 * 1024);
+        assert!(s.entries.len() <= max_entries + 1, "len={}", s.entries.len());
+        assert_eq!(s.stats_recv, 3000, "统计仍按收到的总条数累计");
+        assert_eq!(s.entries.back().unwrap().topic, "t/2999");
+        // 清空后预算归零、容量释放
+        s.clear_entries();
+        assert!(s.entries.is_empty());
+        assert_eq!(s.payload_bytes, 0);
+    }
+
+    #[test]
+    fn truncate_payload_is_idempotent() {
+        let first = truncate_payload("测".repeat(40 * 1024));
+        assert!(first.len() > MAX_PAYLOAD_BYTES);
+        assert!(first.contains("已截断，原始"));
+        let second = truncate_payload(first.clone());
+        assert_eq!(second, first, "worker 与 UI 双重截断不应重复加尾注");
     }
 
     #[test]

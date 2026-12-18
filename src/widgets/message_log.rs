@@ -5,8 +5,10 @@
 //! 按显示宽度折行后拆成若干「行」，用行缓存 + 固定行高列表还原同样的观感：
 //!
 //!   * 每行携带样式分段（时间/主题灰、方向色、命中高亮、分隔线淡）
-//!   * 行缓存按消息 id 增量维护：新消息追加、超过上限被裁剪时同步裁剪
-//!   * 查询词/过滤/字号/折行宽度变化时整体重建
+//!   * 行元数据按消息 id 增量维护（每条消息的行数/命中数）；新消息追加、
+//!     被裁剪时同步裁剪；查询词/过滤/字号/折行宽度变化时整体重建
+//!   * 折行后的行文本只为当前可见的少量消息生成并缓存（有界窗口），
+//!     避免 5000 条消息的折行副本常驻内存
 //!
 //! 交互照搬原版：方向过滤、搜索（筛选=隐藏不匹配 / 高亮=全部显示并标出命中）、
 //! 命中计数与 ▲▼ 导航、自动跟随、JSON 格式化、字号增减、清空日志、
@@ -48,7 +50,74 @@ pub struct LogLine {
     segs: Vec<(usize, usize, SegStyle)>,
 }
 
-/// 行缓存：与 `state.entries` 按 id 对齐
+/// 可见消息的渲染行窗口缓存：只为最近显示过的少量消息保留折行文本，
+/// 避免把全部消息的折行 String 与样式分段常驻内存。
+struct RenderedCache {
+    by_id: HashMap<u64, Vec<LogLine>>,
+    order: VecDeque<u64>,
+    total_lines: usize,
+}
+
+/// 窗口缓存上限：同时保留最近显示过的消息数与总行数（先触发者淘汰最旧）
+const RENDERED_MAX_MSGS: usize = 64;
+const RENDERED_MAX_LINES: usize = 4096;
+
+impl RenderedCache {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            order: VecDeque::new(),
+            total_lines: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_id.clear();
+        self.order.clear();
+        self.total_lines = 0;
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.clear();
+        self.by_id.shrink_to_fit();
+        self.order.shrink_to_fit();
+    }
+
+    fn get(&self, id: u64) -> Option<&Vec<LogLine>> {
+        self.by_id.get(&id)
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(lines) = self.by_id.remove(&id) {
+            self.total_lines = self.total_lines.saturating_sub(lines.len());
+            if let Some(pos) = self.order.iter().position(|x| *x == id) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn insert(&mut self, id: u64, lines: Vec<LogLine>) {
+        if self.by_id.contains_key(&id) {
+            self.remove(id);
+        }
+        self.total_lines += lines.len();
+        self.order.push_back(id);
+        self.by_id.insert(id, lines);
+        while self.order.len() > RENDERED_MAX_MSGS
+            || (self.total_lines > RENDERED_MAX_LINES && self.order.len() > 1)
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_lines) = self.by_id.remove(&old) {
+                self.total_lines = self.total_lines.saturating_sub(old_lines.len());
+            }
+        }
+    }
+}
+
+/// 行缓存：与 `state.entries` 一一对应，只保存每条消息的行数/命中数；
+/// 行的实际文本仅在可见时按需生成（见 `RenderedCache`）。
 struct LogCache {
     /// 已缓存的消息 id
     ids: VecDeque<u64>,
@@ -56,8 +125,10 @@ struct LogCache {
     counts: VecDeque<usize>,
     /// 每条消息的命中次数
     hits: VecDeque<usize>,
-    /// 全部显示行
-    lines: VecDeque<LogLine>,
+    /// 全部可见行总数（`counts` 之和）
+    total_lines: usize,
+    /// 可见消息的折行文本窗口缓存
+    rendered: RenderedCache,
 }
 
 impl LogCache {
@@ -66,7 +137,8 @@ impl LogCache {
             ids: VecDeque::new(),
             counts: VecDeque::new(),
             hits: VecDeque::new(),
-            lines: VecDeque::new(),
+            total_lines: 0,
+            rendered: RenderedCache::new(),
         }
     }
 
@@ -74,7 +146,17 @@ impl LogCache {
         self.ids.clear();
         self.counts.clear();
         self.hits.clear();
-        self.lines.clear();
+        self.total_lines = 0;
+        self.rendered.clear();
+    }
+
+    /// 清空并释放缓冲区容量（「清空日志」时调用，避免高水位容量长期占用）
+    fn clear_and_shrink(&mut self) {
+        self.clear();
+        self.ids.shrink_to_fit();
+        self.counts.shrink_to_fit();
+        self.hits.shrink_to_fit();
+        self.rendered.clear_and_shrink();
     }
 
     /// 显示行下标 → 所属消息 id（`counts` 里 0 行的消息自动跳过）
@@ -88,10 +170,44 @@ impl LogCache {
         }
         None
     }
+
+    /// 取显示行（不可见/超出范围返回 None）；缺缓存时生成该消息的折行文本。
+    fn line_at(
+        &mut self,
+        row: usize,
+        entries: &VecDeque<MsgEntry>,
+        key: &CacheKey,
+        fs: &FontSystem,
+        font: Font,
+        widths: &mut HashMap<char, f32>,
+    ) -> Option<LogLine> {
+        let mut acc = 0usize;
+        for (idx, &n) in self.counts.iter().enumerate() {
+            if row < acc + n {
+                let e = entries.get(idx)?;
+                let line_ix = row - acc;
+                if self.rendered.get(e.id).is_none() {
+                    let (lines, _) = message_lines(
+                        e,
+                        &key.query,
+                        key.json_fmt,
+                        fs,
+                        font,
+                        key.wrap_width,
+                        widths,
+                    );
+                    self.rendered.insert(e.id, lines);
+                }
+                return self.rendered.get(e.id).and_then(|ls| ls.get(line_ix)).cloned();
+            }
+            acc += n;
+        }
+        None
+    }
 }
 
 /// 重建缓存所需的参数（任一变化即整体重建）
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct CacheKey {
     query: String,
     dir: DirFilter,
@@ -148,9 +264,9 @@ impl MessageLogView {
         self.cache.hits.iter().sum()
     }
 
-    /// 可见消息条数
+    /// 可见消息条数（筛选模式下行数为 0 的消息不计入）
     fn visible_count(&self) -> usize {
-        self.cache.ids.len()
+        self.cache.counts.iter().filter(|&&n| n > 0).count()
     }
 }
 
@@ -208,20 +324,10 @@ fn char_width(fs: &FontSystem, font: Font, ch: char, widths: &mut HashMap<char, 
     w
 }
 
-/// 一段文本的宽度。
-fn text_width(
-    fs: &FontSystem,
-    font: Font,
-    s: &str,
-    widths: &mut HashMap<char, f32>,
-) -> f32 {
-    s.chars()
-        .map(|ch| char_width(fs, font, ch, widths))
-        .sum()
-}
-
 /// 按宽度折行，返回每行在原文中的字节区间（相对 `base` 的绝对偏移）。
 /// 拉丁文优先在空格处断行，CJK 逐字断行。
+///
+/// 单次扫描累加宽度（旧实现每行都对剩余整串重新测宽，长 payload 下是 O(n²)）。
 fn wrap_ranges(
     fs: &FontSystem,
     font: Font,
@@ -231,19 +337,21 @@ fn wrap_ranges(
     widths: &mut HashMap<char, f32>,
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    if s.is_empty() {
+        out.push((base, base));
+        return out;
+    }
     let mut start = 0usize;
     while start < s.len() {
-        if text_width(fs, font, &s[start..], widths) <= max_w {
-            out.push((base + start, base + s.len()));
-            break;
-        }
         // 逐字累加，找到能放下的位置
         let mut w = 0.0f32;
         let mut last_ok = start;
         let mut cut: Option<usize> = None;
+        let mut broke = false;
         for (i, ch) in s[start..].char_indices() {
             let cw = char_width(fs, font, ch, widths);
             if w + cw > max_w {
+                broke = true;
                 break;
             }
             w += cw;
@@ -251,6 +359,11 @@ fn wrap_ranges(
             if ch == ' ' {
                 cut = Some(last_ok);
             }
+        }
+        if !broke {
+            // 剩余全部放得下
+            out.push((base + start, base + s.len()));
+            break;
         }
         if last_ok == start {
             // 单个字符就超宽：强制断一个字符，避免死循环
@@ -404,15 +517,34 @@ fn message_lines(
     max_w: f32,
     widths: &mut HashMap<char, f32>,
 ) -> (Vec<LogLine>, usize) {
-    let payload_text = if json_fmt {
-        pretty_json(&e.payload)
-    } else {
-        e.payload.clone()
-    };
-    let (block, payload_offset) = format_block(&e.time, arrow_of(e), &e.topic, &payload_text);
-    let spans = message_spans(e, &payload_text, payload_offset, query);
-    let hits = find_ranges(&payload_text, query).len();
+    let formatted = json_fmt.then(|| pretty_json(&e.payload));
+    let payload_text = formatted.as_deref().unwrap_or(e.payload.as_str());
+    let (block, payload_offset) = format_block(&e.time, arrow_of(e), &e.topic, payload_text);
+    let spans = message_spans(e, payload_text, payload_offset, query);
+    let hits = find_ranges(payload_text, query).len();
     let lines = build_lines(&block, &spans, fs, font, max_w, widths);
+    (lines, hits)
+}
+
+/// 只统计一条消息折行后的总行数与命中数（不生成/保留行文本），
+/// 供行元数据缓存使用；可见时再按需生成对应消息的 `LogLine`。
+fn message_metrics(
+    e: &MsgEntry,
+    query: &str,
+    json_fmt: bool,
+    fs: &FontSystem,
+    font: Font,
+    max_w: f32,
+    widths: &mut HashMap<char, f32>,
+) -> (usize, usize) {
+    let formatted = json_fmt.then(|| pretty_json(&e.payload));
+    let payload_text = formatted.as_deref().unwrap_or(e.payload.as_str());
+    let (block, _) = format_block(&e.time, arrow_of(e), &e.topic, payload_text);
+    let hits = find_ranges(payload_text, query).len();
+    let mut lines = 0usize;
+    for phys in block.split('\n') {
+        lines += wrap_ranges(fs, font, phys, 0, max_w, widths).len();
+    }
     (lines, hits)
 }
 
@@ -428,71 +560,73 @@ fn arrow_of(e: &MsgEntry) -> &'static str {
 fn sync_cache(
     view: &mut MessageLogView,
     state: &AppState,
-    key: CacheKey,
+    key: &CacheKey,
     fs: &FontSystem,
     font: Font,
 ) {
-    if view.cache_key.as_ref() != Some(&key) {
+    if view.cache_key.as_ref() != Some(key) {
         rebuild_cache(view, state, key, fs, font);
         return;
     }
-    let ids: Vec<u64> = state.entries.iter().map(|e| e.id).collect();
+    // 缓存比 state 还新（state 被清空重填）→ 整体重建
+    if let (Some(cl), Some(last)) = (view.cache.ids.back().copied(), state.entries.back()) {
+        if cl > last.id {
+            rebuild_cache(view, state, key, fs, font);
+            return;
+        }
+    }
+    let dir = view.dir;
+    let filter_mode = view.filter_mode;
+    let json_fmt = view.json_fmt;
+    let query = view.query.clone();
+    let cache = &mut view.cache;
+    let widths = &mut view.widths;
     // 头部裁剪：state 丢弃了最旧的消息
-    if let Some(&first) = ids.first() {
-        while let Some(&cid) = view.cache.ids.front() {
-            if cid < first {
-                let n = view.cache.counts.pop_front().unwrap_or(0);
-                view.cache.hits.pop_front();
-                view.cache.ids.pop_front();
-                for _ in 0..n {
-                    view.cache.lines.pop_front();
-                }
+    if let Some(first) = state.entries.front() {
+        while let Some(&cid) = cache.ids.front() {
+            if cid < first.id {
+                let n = cache.counts.pop_front().unwrap_or(0);
+                cache.hits.pop_front();
+                cache.ids.pop_front();
+                cache.total_lines = cache.total_lines.saturating_sub(n);
+                cache.rendered.remove(cid);
             } else {
                 break;
             }
         }
     } else {
-        view.cache.clear();
+        cache.clear();
+        return;
     }
     // 尾部追加
-    let cache_last = view.cache.ids.back().copied();
+    let cache_last = cache.ids.back().copied();
     let start = match cache_last {
         None => 0,
-        Some(cl) => ids.iter().position(|&id| id > cl).unwrap_or(ids.len()),
+        Some(cl) => match state.entries.binary_search_by(|e| e.id.cmp(&cl)) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        },
     };
-    if start < ids.len() {
-        // 缓存比 state 还新（state 被清空重填）→ 整体重建
-        if let Some(cl) = cache_last {
-            if cl > ids[ids.len() - 1] {
-                rebuild_cache(view, state, key, fs, font);
-                return;
-            }
+    for e in state.entries.iter().skip(start) {
+        if !passes(dir, filter_mode, query.as_str(), e) {
+            cache.ids.push_back(e.id);
+            cache.counts.push_back(0);
+            cache.hits.push_back(0);
+            continue;
         }
-        for (i, &id) in ids.iter().enumerate().skip(start) {
-            let e = &state.entries[i];
-            if !passes(view.dir, view.filter_mode, &view.query, e) {
-                view.cache.ids.push_back(id);
-                view.cache.counts.push_back(0);
-                view.cache.hits.push_back(0);
-                continue;
-            }
-            let (lines, hits) = message_lines(
-                e,
-                &view.query,
-                view.json_fmt,
-                fs,
-                font,
-                key.wrap_width,
-                &mut view.widths,
-            );
-            let n = lines.len();
-            view.cache.ids.push_back(id);
-            view.cache.counts.push_back(n);
-            view.cache.hits.push_back(hits);
-            for l in lines {
-                view.cache.lines.push_back(l);
-            }
-        }
+        let (n, hits) = message_metrics(
+            e,
+            query.as_str(),
+            json_fmt,
+            fs,
+            font,
+            key.wrap_width,
+            widths,
+        );
+        cache.ids.push_back(e.id);
+        cache.counts.push_back(n);
+        cache.hits.push_back(hits);
+        cache.total_lines += n;
     }
 }
 
@@ -500,37 +634,40 @@ fn sync_cache(
 fn rebuild_cache(
     view: &mut MessageLogView,
     state: &AppState,
-    key: CacheKey,
+    key: &CacheKey,
     fs: &FontSystem,
     font: Font,
 ) {
-    view.cache.clear();
-    view.widths.clear();
+    let dir = view.dir;
+    let filter_mode = view.filter_mode;
+    let json_fmt = view.json_fmt;
+    let query = view.query.clone();
+    let cache = &mut view.cache;
+    let widths = &mut view.widths;
+    cache.clear();
+    widths.clear();
     for e in &state.entries {
-        if !passes(view.dir, view.filter_mode, &view.query, e) {
-            view.cache.ids.push_back(e.id);
-            view.cache.counts.push_back(0);
-            view.cache.hits.push_back(0);
+        if !passes(dir, filter_mode, query.as_str(), e) {
+            cache.ids.push_back(e.id);
+            cache.counts.push_back(0);
+            cache.hits.push_back(0);
             continue;
         }
-        let (lines, hits) = message_lines(
+        let (n, hits) = message_metrics(
             e,
-            &view.query,
-            view.json_fmt,
+            query.as_str(),
+            json_fmt,
             fs,
             font,
             key.wrap_width,
-            &mut view.widths,
+            widths,
         );
-        let n = lines.len();
-        view.cache.ids.push_back(e.id);
-        view.cache.counts.push_back(n);
-        view.cache.hits.push_back(hits);
-        for l in lines {
-            view.cache.lines.push_back(l);
-        }
+        cache.ids.push_back(e.id);
+        cache.counts.push_back(n);
+        cache.hits.push_back(hits);
+        cache.total_lines += n;
     }
-    view.cache_key = Some(key);
+    view.cache_key = Some(key.clone());
 }
 
 /// 渲染一行（按样式分段上色）。
@@ -795,9 +932,12 @@ fn toolbar_clear_group(view: &mut MessageLogView, state: &mut AppState, ui: &mut
         .tooltip("清空全部消息")
         .clicked()
     {
-        state.entries.clear();
-        view.cache.clear();
+        state.clear_entries();
+        view.cache.clear_and_shrink();
         view.cache_key = None;
+        view.widths.clear();
+        view.widths.shrink_to_fit();
+        view.context_entry = None;
         view.nav_index = 0;
     }
 }
@@ -847,7 +987,6 @@ fn render_list(
     let t = ui.theme();
     // 折行宽度：列表可用宽度减去左右留白（available_width 需要可变借用，先算）
     let wrap_width = (ui.available_width() - 16.0).max(120.0);
-    let fs = ui.font_system();
     let font = Font::mono(view.font_size);
     let key = CacheKey {
         query: view.query.clone(),
@@ -857,22 +996,30 @@ fn render_list(
         json_fmt: view.json_fmt,
         wrap_width,
     };
-    sync_cache(view, state, key, fs, font);
+    {
+        let fs = ui.font_system();
+        sync_cache(view, state, &key, fs, font);
+    }
 
-    let line_count = view.cache.lines.len();
+    let line_count = view.cache.total_lines;
     let row_h = (view.font_size * 1.45).max(14.0);
-    let lines: Vec<LogLine> = view.cache.lines.iter().cloned().collect();
     // 默认始终自动滚动到最新消息（新消息到达时保持贴底；用户手动上滚后不强行拉回）
     let list = ui
         .list(line_count)
         .row_height(row_h)
         .fill()
         .stick_to_end();
+    let entries = &state.entries;
     let resp: Response = list.show(|ui, row| {
-        if let Some(line) = lines.get(row) {
+        let line = {
+            let fs = ui.font_system();
+            let (cache, widths) = (&mut view.cache, &mut view.widths);
+            cache.line_at(row, entries, &key, fs, font, widths)
+        };
+        if let Some(line) = line {
             // 左侧留白 8px（原版日志行的 px_2）
             ui.row().w_fill().px(8.0).children(|ui| {
-                render_line(ui, line, &t, hl_bg, hl_fg);
+                render_line(ui, &line, &t, hl_bg, hl_fg);
             });
         }
     });
