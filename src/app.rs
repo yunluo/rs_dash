@@ -43,6 +43,8 @@ pub struct RootApp {
     batches: Option<Receiver<Vec<MqttEvent>>>,
     bridge_started: bool,
     fullscreen: bool,
+    /// 菜单「全屏显示/退出全屏」的切换请求，下一帧帧首应用
+    pending_fullscreen: Option<bool>,
     /// 最近一次写盘的窗口/界面状态（db/ui_state.json）
     last_saved_ui: crate::store::UiState,
     /// 上次检查/写盘时间（节流到约 1s 一次）
@@ -72,6 +74,7 @@ impl RootApp {
             batches: None,
             bridge_started: false,
             fullscreen: false,
+            pending_fullscreen: None,
             last_saved_ui: crate::store::UiState::default(),
             last_save_at: None,
             pending_maximized: false,
@@ -86,29 +89,45 @@ impl RootApp {
         self.last_saved_ui = state;
     }
 
-    /// 采集当前窗口/界面状态；最大化时保留上次还原态的宽高与位置
+    /// 采集当前窗口/界面状态；最大化/全屏时保留上次还原态的宽高与位置
+    /// （全屏时窗口尺寸是屏幕尺寸、位置是 0,0，写入会把下次启动窗口撑满屏幕）
     fn capture_ui_state(&self, ui: &Ui<'_>) -> crate::store::UiState {
         let (w, h) = ui.window_size();
         let maximized = ui.window_maximized();
         let mut saved = self.last_saved_ui.clone();
-        if !maximized {
-            if w.is_finite() && w >= 1.0 {
-                saved.width = w.clamp(crate::store::UiState::MIN_WIDTH, 10000.0);
-            }
-            if h.is_finite() && h >= 1.0 {
-                saved.height = h.clamp(crate::store::UiState::MIN_HEIGHT, 10000.0);
-            }
-            if let Some((x, y)) = ui.window_position() {
-                if x.is_finite() && y.is_finite() {
-                    saved.x = Some(x);
-                    saved.y = Some(y);
+        if !self.fullscreen {
+            if !maximized {
+                if w.is_finite() && w >= 1.0 {
+                    saved.width = w.clamp(crate::store::UiState::MIN_WIDTH, 10000.0);
+                }
+                if h.is_finite() && h >= 1.0 {
+                    saved.height = h.clamp(crate::store::UiState::MIN_HEIGHT, 10000.0);
+                }
+                if let Some((x, y)) = ui.window_position() {
+                    if x.is_finite() && y.is_finite() {
+                        saved.x = Some(x);
+                        saved.y = Some(y);
+                    }
                 }
             }
+            saved.maximized = maximized;
         }
-        saved.maximized = maximized;
         saved.log_font_size = self.log.font_size.clamp(8.0, 24.0);
         saved.publish_height = (self.publish_height > 0.0).then_some(self.publish_height);
         saved
+    }
+
+    /// 切换全屏：进入前先保存当前窗口几何（避免全屏尺寸污染 ui_state），
+    /// 退出后由常规自动保存/关闭保存写回还原态。
+    fn apply_fullscreen(&mut self, ui: &mut Ui<'_>, on: bool) {
+        if self.fullscreen == on {
+            return;
+        }
+        if on {
+            self.save_ui_state_now(ui);
+        }
+        self.fullscreen = on;
+        ui.set_fullscreen(on);
     }
 
     fn save_ui_state_now(&mut self, ui: &Ui<'_>) {
@@ -412,9 +431,14 @@ impl RootApp {
                 if ui.menu_item("导出数据").clicked() {
                     dialogs::open_export(&mut self.dialogs);
                 }
-                if ui.menu_item("全屏显示").clicked() {
-                    self.fullscreen = true;
-                    ui.set_fullscreen(true);
+                let fullscreen_label = if self.fullscreen {
+                    "退出全屏"
+                } else {
+                    "全屏显示"
+                };
+                if ui.menu_item(fullscreen_label).clicked() {
+                    // 下一帧帧首统一应用（与主题切换同理，避免点击帧布局抖动）
+                    self.pending_fullscreen = Some(!self.fullscreen);
                 }
                 ui.menu_separator();
                 if ui.menu_item("设置").clicked() {
@@ -443,16 +467,23 @@ impl App for RootApp {
         // 每秒重画一帧：状态栏的时长/速率读数（原 gpui 版是 1s 定时器任务）
         ui.request_repaint_after(std::time::Duration::from_secs(1));
 
+        // 全屏切换：菜单请求（上一帧记下）与 F11 快捷键
+        if let Some(on) = self.pending_fullscreen.take() {
+            self.apply_fullscreen(ui, on);
+        }
         // 全局快捷键
         if ui.action(Action::ToggleFullscreen) {
-            self.fullscreen = !self.fullscreen;
-            ui.set_fullscreen(self.fullscreen);
+            let on = !self.fullscreen;
+            self.apply_fullscreen(ui, on);
         }
         if ui.action(Action::OpenTopicSearch) {
             topic_search::open(ui);
         }
 
-        self.title_bar(ui);
+        // 全屏时隐藏自绘标题栏（系统全屏没有标题栏，菜单栏/状态栏保留）
+        if !self.fullscreen {
+            self.title_bar(ui);
+        }
         self.menu_bar(ui);
 
         let t = ui.theme();
@@ -479,8 +510,9 @@ impl App for RootApp {
                 const SPLIT_HANDLE_H: f32 = 5.0;
 
                 let (win_w, win_h) = ui.window_size();
+                let title_h = if self.fullscreen { 0.0 } else { TITLE_BAR_H };
                 let total_h =
-                    (win_h - TITLE_BAR_H - MENU_BAR_H - status_bar::height(win_w)).max(0.0);
+                    (win_h - title_h - MENU_BAR_H - status_bar::height(win_w)).max(0.0);
                 let publish_min = publish_bar::min_height(ui);
                 if self.publish_height <= 0.0 {
                     // 首次进入按 4 行载荷的完整高度显示
