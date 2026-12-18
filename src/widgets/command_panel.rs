@@ -30,6 +30,7 @@ pub fn render(
     view: &mut CommandPanelView,
     state: &mut AppState,
     dialogs: &mut crate::widgets::dialogs::DialogsView,
+    header_h: f32,
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
@@ -59,11 +60,13 @@ pub fn render(
         .h_fill()
         .bg(surface)
         .children(|ui| {
+            // 标题行：与右侧日志工具栏同高、同底色，底部分隔线与右侧连续对齐
             ui.row()
                 .w_fill()
+                .h(header_h)
                 .px(8.0)
-                .py(4.0)
                 .items_center()
+                .bg(t.background)
                 .children(|ui| {
                     ui.text("快捷命令")
                         .text_sm()

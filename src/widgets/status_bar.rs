@@ -11,6 +11,14 @@ use cpui::{Color, IconName, Style, Ui};
 /// 群组内设备数超过该阈值时，显示名去掉「群组_」前缀（对齐 mqtt_dash）
 const SIMPLIFY_THRESHOLD: usize = 100;
 
+/// 常用命令项 tooltip 的字符上限（对齐 mqtt_dash 的 `payload[:200]`）。
+const PAYLOAD_TOOLTIP_CHARS: usize = 200;
+
+/// 常用命令项的 tooltip：payload 的前 200 个字符；空 payload 返回空串（不显示）。
+fn payload_tooltip(payload: &str) -> String {
+    payload.chars().take(PAYLOAD_TOOLTIP_CHARS).collect()
+}
+
 /// 窄窗口（宽度小于该值）状态栏改用两行排布。
 pub const COMPACT_BREAKPOINT: f32 = 1100.0;
 
@@ -232,7 +240,9 @@ pub fn render(
                         ui.submenu(group_label.clone()).children(|ui| {
                             for (label, d) in &items {
                                 let topic = d.topic.clone();
-                                if ui.menu_item(format!("[py] {label}")).clicked() {
+                                // 只对接 py_agent，条目不带 agent 类型前缀；tooltip 显示完整主题
+                                // （条目多时显示名去掉了「群组_」前缀，全貌只在这里可见，对齐 mqtt_dash）
+                                if ui.menu_item(label.clone()).tooltip(&topic).clicked() {
                                     // 复制完整主题 + 填充发布栏主题
                                     ui.copy_text(topic.clone());
                                     state.draft = Some(DraftFill {
@@ -255,20 +265,25 @@ pub fn render(
             .icon_end(IconName::ChevronDown)
             .response();
         ui.tooltip(&fav_btn, "点击查看常用命令");
-        let favs: Vec<(usize, String)> = state
+        let favs: Vec<(usize, String, String)> = state
             .commands
             .iter()
             .enumerate()
             .filter(|(_, c)| c.favorite)
-            .map(|(i, c)| (i, c.name.clone()))
+            .map(|(i, c)| (i, c.name.clone(), c.payload.clone()))
             .collect();
         ui.dropdown_menu(&fav_btn).children(|ui| {
             if favs.is_empty() {
                 ui.menu_item("（无收藏）").disabled(true);
                 return;
             }
-            for (i, name) in favs {
-                if ui.menu_item(name).clicked() {
+            for (i, name, payload) in favs {
+                let mut item = ui.menu_item(name);
+                // tooltip 显示 payload 前 200 字符，空 payload 不显示（对齐 mqtt_dash）
+                if !payload.is_empty() {
+                    item = item.tooltip(payload_tooltip(&payload));
+                }
+                if item.clicked() {
                     crate::widgets::dialogs::activate_command(state, dialogs, i);
                 }
             }
@@ -333,5 +348,17 @@ pub fn render(
                 });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn payload_tooltip_truncates_by_chars() {
+        assert_eq!(super::payload_tooltip(""), "");
+        assert_eq!(super::payload_tooltip("cmd:sysinfo"), "cmd:sysinfo");
+        // 按字符而非字节截断：300 个中文应剩 200 个完整字符
+        let tip = super::payload_tooltip(&"中".repeat(300));
+        assert_eq!(tip.chars().count(), 200);
+    }
 }
 

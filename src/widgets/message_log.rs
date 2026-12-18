@@ -762,6 +762,19 @@ pub fn render(
     });
 }
 
+/// 右侧栏宽度达到此值时工具栏单行排布（左侧「快捷命令」标题行按同一阈值对齐高度）。
+const TOOLBAR_WIDE_AVAIL: f32 = 900.0;
+
+/// 日志工具栏高度：宽屏单行 32px（24px 控件 + 上下各 4px），
+/// 窄屏两行 60px（两行 24px + 4px 间距 + 上下各 4px）。
+pub fn toolbar_height(avail: f32) -> f32 {
+    if avail >= TOOLBAR_WIDE_AVAIL {
+        32.0
+    } else {
+        60.0
+    }
+}
+
 /// 工具栏：方向过滤、搜索、筛选/高亮、命中计数、JSON 格式化、字号、清空。
 ///
 /// 宽窗口（默认 1200）单行排布；窄窗口显式拆成两行，而不是靠 flex_wrap 折行
@@ -777,6 +790,7 @@ fn render_toolbar(
         .w_fill()
         // 宽度上限：否则工具栏的内容宽度会把右侧栏撑宽，窗口右边的按钮被顶出去
         .max_w(avail)
+        .h(toolbar_height(avail))
         .px(8.0)
         .py(4.0)
         .gap(4.0)
@@ -785,7 +799,7 @@ fn render_toolbar(
         // 让工具栏与日志主体有清晰分界
         .bg(t.background)
         .children(|ui| {
-            if avail >= 900.0 {
+            if avail >= TOOLBAR_WIDE_AVAIL {
                 // 单行：过滤条件 + 显示选项 + 字号 + 清空
                 toolbar_dir_group(view, ui);
                 crate::widgets::vdivider(ui);
@@ -844,14 +858,19 @@ fn toolbar_dir_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
 fn toolbar_search_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
     let muted = ui.theme().muted_foreground;
     let mut query = view.query.clone();
-    let base = ui
-        .text_input(&mut query)
-        .small()
-        .icon(cpui::IconName::Search)
-        .placeholder("筛选消息内容…")
-        .clearable();
+    // 与发布栏主题框一致：去掉 cpui 输入框聚焦时的 3px 外焦点环，
+    // 只保留 1px 主色边框
+    let input_theme = crate::theme::input_theme(ui.theme());
     // 吃满行内剩余宽度：宽窗口下拉长，窄窗口两行布局里同样铺满第一行
-    let input = base.w_fill().response();
+    let input = ui.with_theme(input_theme, |ui| {
+        ui.text_input(&mut query)
+            .small()
+            .icon(cpui::IconName::Search)
+            .placeholder("筛选消息内容…")
+            .clearable()
+            .w_fill()
+            .response()
+    });
     if input.changed() {
         view.query = query.trim().to_string();
         view.nav_index = 0;

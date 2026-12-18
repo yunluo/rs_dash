@@ -493,6 +493,10 @@ impl App for RootApp {
         self.menu_bar(ui);
 
         let t = ui.theme();
+        // 右侧栏可用宽度（= 窗口宽 - 左侧 280px），用于让左「快捷命令」标题行
+        // 与右侧日志工具栏同高，两条底部分隔线在分栏处连续对齐
+        let (main_win_w, _) = ui.window_size();
+        let main_header_h = message_log::toolbar_height((main_win_w - 280.0).max(0.0));
         ui.row().w_fill().h_fill().children(|ui| {
             // 左侧命令面板：280px 宽，右边一条分隔线（原版 border_r_1）
             ui.row().w(280.0).h_fill().children(|ui| {
@@ -501,6 +505,7 @@ impl App for RootApp {
                         &mut self.panel,
                         &mut self.state,
                         &mut self.dialogs,
+                        main_header_h,
                         ui,
                     );
                 });
