@@ -33,13 +33,6 @@ pub struct DialogsView {
     pub set_ftp_path: String,
     pub set_ftp_user: String,
     pub set_ftp_pass: String,
-    pub set_s3_endpoint: String,
-    pub set_s3_bucket: String,
-    pub set_s3_prefix: String,
-    pub set_s3_ak: String,
-    pub set_s3_sk: String,
-    /// 清单来源："ftp" | "s3"
-    pub set_source: String,
     // —— 连接 ——
     pub conn_host: String,
     pub conn_port: String,
@@ -129,13 +122,6 @@ pub fn open_settings(state: &AppState, view: &mut DialogsView) {
     view.set_ftp_path = s.ftp_base_path.clone();
     view.set_ftp_user = s.ftp_user.clone();
     view.set_ftp_pass = s.ftp_pass.clone();
-    view.set_s3_endpoint = s.s3_endpoint.clone();
-    view.set_s3_bucket = s.s3_bucket.clone();
-    view.set_s3_prefix = s.s3_prefix.clone();
-    view.set_s3_ak = s.s3_ak.clone();
-    view.set_s3_sk = s.s3_sk.clone();
-    // 旧 settings.json 无此字段（空值）时默认 FTP
-    view.set_source = if s.ids_source == "s3" { "s3" } else { "ftp" }.to_string();
     view.pending_open = Some("settings");
 }
 
@@ -380,33 +366,14 @@ fn render_settings(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>
             field(ui, "心跳（秒）", &mut view.set_keepalive, "60", false);
             field(ui, "截图 URL", &mut view.set_screen, "", false);
             ui.separator();
-            ui.text("软件 ID 清单")
+            ui.text("软件 ID 清单（FTP）")
                 .text_size(12.0)
                 .font_medium()
                 .muted();
-            // 来源切换：分段控件（浅底选中，不与「保存」争抢主色）
-            ui.row().gap(8.0).items_center().children(|ui| {
-                let t = ui.theme();
-                ui.text("来源").w(88.0).text_color(t.muted_foreground);
-                let current = if view.set_source == "s3" { "s3" } else { "ftp" };
-                if let Some(v) =
-                    crate::widgets::segmented(ui, current, &[("FTP", "ftp"), ("S3", "s3")])
-                {
-                    view.set_source = v.to_string();
-                }
-            });
-            if view.set_source == "s3" {
-                field(ui, "S3 地址", &mut view.set_s3_endpoint, "如 http://10.0.0.1:9000", false);
-                field(ui, "桶", &mut view.set_s3_bucket, "", false);
-                field(ui, "S3 路径", &mut view.set_s3_prefix, "如 pypi/log", false);
-                field(ui, "AK", &mut view.set_s3_ak, "留空 = 匿名访问", false);
-                field(ui, "SK", &mut view.set_s3_sk, "", true);
-            } else {
-                field(ui, "FTP 地址", &mut view.set_ftp_host, "", false);
-                field(ui, "FTP 路径", &mut view.set_ftp_path, "", false);
-                field(ui, "FTP 用户", &mut view.set_ftp_user, "", false);
-                field(ui, "FTP 密码", &mut view.set_ftp_pass, "", true);
-            }
+            field(ui, "FTP 地址", &mut view.set_ftp_host, "", false);
+            field(ui, "FTP 路径", &mut view.set_ftp_path, "", false);
+            field(ui, "FTP 用户", &mut view.set_ftp_user, "", false);
+            field(ui, "FTP 密码", &mut view.set_ftp_pass, "", true);
             ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
                 if ui.button("取消").clicked() {
                     ui.close_dialog("settings");
@@ -440,12 +407,8 @@ fn save_settings(view: &mut DialogsView, state: &mut AppState) -> bool {
         Ok(k) if k >= 10 => k,
         _ => return false, // 心跳至少 10 秒
     };
-    // 校验跟随来源：当前来源的服务器字段必填
-    if view.set_source == "s3" {
-        if view.set_s3_endpoint.trim().is_empty() || view.set_s3_bucket.trim().is_empty() {
-            return false;
-        }
-    } else if view.set_ftp_host.trim().is_empty() {
+    // 软件 ID 清单走 FTP：FTP 地址必填
+    if view.set_ftp_host.trim().is_empty() {
         return false;
     }
     let s = &mut state.settings;
@@ -457,12 +420,6 @@ fn save_settings(view: &mut DialogsView, state: &mut AppState) -> bool {
     s.ftp_base_path = view.set_ftp_path.trim().to_string();
     s.ftp_user = view.set_ftp_user.trim().to_string();
     s.ftp_pass = view.set_ftp_pass.trim().to_string();
-    s.ids_source = view.set_source.clone();
-    s.s3_endpoint = view.set_s3_endpoint.trim().to_string();
-    s.s3_bucket = view.set_s3_bucket.trim().to_string();
-    s.s3_prefix = view.set_s3_prefix.trim().to_string();
-    s.s3_ak = view.set_s3_ak.trim().to_string();
-    s.s3_sk = view.set_s3_sk.trim().to_string();
     if let Err(e) = s.save(std::path::Path::new("db/settings.json")) {
         log::warn!("保存设置失败: {e}");
     }
@@ -793,7 +750,7 @@ fn render_export(view: &mut DialogsView, state: &AppState, ui: &mut Ui<'_>) {
     });
     if pick_path {
         let format = crate::export::ExportFormat::from_key(&view.export_format);
-        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let stamp = crate::time_util::now_local().compact_stamp();
         let default_name = format!("messages_{stamp}.{}", format.extension());
         ui.show_file_dialog(
             "export_messages",

@@ -1,9 +1,7 @@
-//! 软件 ID 清单：后台线程每小时拉取（对齐 mqtt_dash `_fetch_ftp_ids`
+//! 软件 ID 清单：后台线程每小时经 FTP 拉取（对齐 mqtt_dash `_fetch_ftp_ids`
 //! + 3600000ms QTimer）。
 //!
-//! 来源由设置里的 `ids_source` 决定：`"ftp"`（默认）走 FTP `nlst`（本模块），
-//! `"s3"` 走 S3 `ListObjectsV2`（[`crate::s3`]，私有内网 MinIO 等，
-//! path-style 加纯 HTTP）。配置在「工具 → 设置」录入（db/settings.json）；
+//! 配置在「工具 → 设置」录入（db/settings.json，FTP 地址/路径/用户/密码）；
 //! 线程每轮从磁盘重读设置，保存设置会通过 [`request_refetch`] 立即触发拉取。
 
 use crate::bridge::MqttEvent;
@@ -13,10 +11,9 @@ use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use suppaftp::FtpStream;
 
-/// 厂别清单（与发现模块同一套；S3 拉取也按此遍历）
-pub(crate) const FACTORIES: [&str; 5] = ["ha01", "ha02", "ha03", "ha05", "rpcb"];
+/// 厂别清单（与发现模块同一套）
+const FACTORIES: [&str; 5] = ["ha01", "ha02", "ha03", "ha05", "rpcb"];
 /// 拉取周期（原版 3600000ms）
 const FETCH_INTERVAL: Duration = Duration::from_secs(3600);
 /// FTP 连接/操作超时（原版 socket 级 timeout=30s，覆盖全部后续操作）
@@ -73,7 +70,7 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
     }
     let mut ftp = None;
     for addr in &addrs {
-        match FtpStream::connect_timeout(*addr, FTP_TIMEOUT) {
+        match crate::ftp::FtpClient::connect_timeout(*addr, FTP_TIMEOUT) {
             Ok(f) => {
                 ftp = Some(f);
                 break;
@@ -82,15 +79,8 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
         }
     }
     let mut ftp = ftp?;
-    // connect_timeout 只覆盖 TCP 握手；给控制 socket 设读写超时，
-    // 防止服务器半开/静默时 login/nlst 永久阻塞（对齐原版 socket 级 timeout）
-    if let Err(e) = ftp.get_ref().set_read_timeout(Some(FTP_TIMEOUT)) {
-        log::warn!("设置 FTP 读超时失败: {e}");
-    }
-    if let Err(e) = ftp.get_ref().set_write_timeout(Some(FTP_TIMEOUT)) {
-        log::warn!("设置 FTP 写超时失败: {e}");
-    }
-
+    // connect_timeout 同时给控制 socket 设了读写超时（覆盖 login/nlst/mlst），
+    // 防止服务器半开/静默时永久阻塞
     if let Err(e) = ftp.login(&cfg.ftp_user, &cfg.ftp_pass) {
         log::warn!("软件ID FTP 登录失败（用户 {}）: {e}", cfg.ftp_user);
         return None;
@@ -118,7 +108,7 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
             if app_id.is_empty() {
                 continue;
             }
-            // 只收目录（软件 ID 是目录名）。suppaftp 的 mlst 返回原始 MLST 行
+            // 只收目录（软件 ID 是目录名）。mlst 返回事实行
             // （形如 `type=dir;size=...; /path`），直接查 type 事实；
             // 服务器不支持 MLST 时按目录处理——宁可多显示也不清空清单
             let is_dir = ftp
@@ -156,12 +146,7 @@ pub fn spawn_fetch_thread(events: async_channel::Sender<MqttEvent>) {
         .name("ids-fetch".to_string())
         .spawn(move || loop {
             let cfg = Settings::load(Path::new("db/settings.json"));
-            // 来源分派：s3 走 ListObjectsV2，其余（含空值）一律 FTP——
-            // 未知值回退 FTP 保证升级旧 settings.json 行为不变
-            let listing = match cfg.ids_source.as_str() {
-                "s3" => crate::s3::fetch_s3_ids(&cfg),
-                _ => fetch_ftp_ids(&cfg),
-            };
+            let listing = fetch_ftp_ids(&cfg);
             // 网络类全失败（None）不推送：保留 UI 上最近一次有效清单；
             // 至少一个厂别成功则推送（含空表：服务器清单确实被清空了）
             if let Some(map) = listing {

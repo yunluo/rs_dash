@@ -85,12 +85,42 @@ impl MqttHandle {
 }
 
 /// 随机 client_id：rs_dash_ + 12 位 hex
+///
+/// 用纳秒时间 + 进程号 + 进程内原子计数混合 xorshift64* 生成，
+/// 替代 rand（仅此处使用，省掉 rand/rand_chacha/getrandom 依赖）。
 pub fn gen_client_id() -> String {
-    use rand::RngCore;
-    let mut buf = [0u8; 6];
-    rand::rng().fill_bytes(&mut buf);
-    format!(
-        "rs_dash_{}",
-        buf.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    )
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    format!("rs_dash_{:012x}", v & 0xFFFF_FFFF_FFFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gen_client_id;
+    use std::collections::HashSet;
+
+    #[test]
+    fn client_id_has_12_hex_digits_and_is_unique() {
+        let mut seen = HashSet::new();
+        for _ in 0..200 {
+            let id = gen_client_id();
+            let hex = id.strip_prefix("rs_dash_").expect("前缀");
+            assert_eq!(hex.len(), 12);
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(seen.insert(id), "client_id 不应重复");
+        }
+    }
 }

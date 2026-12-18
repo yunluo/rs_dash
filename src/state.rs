@@ -235,7 +235,7 @@ impl AppState {
     /// 收到/发出一条消息（sent=true 时计入发送并做回声过滤由调用方决定）
     pub fn push_entry(&mut self, topic: String, payload: String, sent: bool) {
         let payload = truncate_payload(payload);
-        let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let time = crate::time_util::now_local().timestamp();
         self.next_id += 1;
         self.payload_bytes += payload.len();
         self.entries.push_back(MsgEntry {

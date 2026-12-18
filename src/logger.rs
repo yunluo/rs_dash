@@ -54,10 +54,10 @@ impl Log for DualLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let now = chrono::Local::now();
+        let now = crate::time_util::now_local();
         let line = format!(
             "{} [{}] [{}] {}\n",
-            now.format("%Y-%m-%d %H:%M:%S%.3f"),
+            now.log_timestamp(),
             record.level(),
             record.target(),
             record.args()
@@ -65,7 +65,7 @@ impl Log for DualLogger {
         // GUI 子系统下 stdout 可能不可用（无控制台），print! 写失败会 panic，
         // 这里忽略错误：日志以文件为准，控制台只是尽力而为。
         let _ = std::io::stdout().write_all(line.as_bytes());
-        let today = now.format("%Y%m%d").to_string();
+        let today = now.ymd();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_day(&mut guard, &today);
         // 锁中毒（持锁期间 panic）时继续用里面的 File：日志不应把进程带崩，
@@ -97,7 +97,7 @@ fn install_panic_hook() {
 
 /// 删除 log_dir 下超过保留期的 `YYYYMMDD.log`。
 fn cleanup_old_logs(log_dir: &Path, keep_days: i64) {
-    let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(keep_days);
+    let cutoff = crate::time_util::now_local().days_since_epoch() - keep_days;
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
@@ -106,10 +106,7 @@ fn cleanup_old_logs(log_dir: &Path, keep_days: i64) {
         let Some(stem) = name.strip_suffix(".log") else {
             continue;
         };
-        if stem.len() != 8 || !stem.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(day) = chrono::NaiveDate::parse_from_str(stem, "%Y%m%d") else {
+        let Some(day) = crate::time_util::parse_ymd_days(stem) else {
             continue;
         };
         if day < cutoff {
@@ -127,7 +124,7 @@ pub fn init(log_dir: &Path) -> anyhow::Result<()> {
     } else {
         LevelFilter::Info
     };
-    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    let today = crate::time_util::now_local().ymd();
     let file_path = log_dir.join(format!("{today}.log"));
     let file = OpenOptions::new().create(true).append(true).open(file_path)?;
     log::set_boxed_logger(Box::new(DualLogger {
@@ -152,10 +149,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rs_dash_test_logs_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let ancient = dir.join("20000101.log");
-        let fresh = dir.join(format!(
-            "{}.log",
-            chrono::Local::now().format("%Y%m%d")
-        ));
+        let fresh = dir.join(format!("{}.log", crate::time_util::now_local().ymd()));
         let unrelated = dir.join("notes.txt");
         fs::write(&ancient, "old").unwrap();
         fs::write(&fresh, "today").unwrap();

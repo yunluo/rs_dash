@@ -17,31 +17,23 @@ async-channel = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-ini = "0.21"
-chrono = "0.4"
 # std：logger.rs 用了 log::set_boxed_logger（需要 alloc/std）
 log = { version = "0.4", features = ["std"] }
 # Win32_Security：single_instance.rs 的 CreateMutexW 签名引用 SECURITY_ATTRIBUTES，被该 feature 门控
 #   （目前靠 tokio/mio/gpui 的 feature unification 顺带启用，显式声明避免依赖升级后编译失败）
+# Win32_System_SystemInformation：time_util.rs 的 GetLocalTime/GetSystemTime
 # Win32_UI_WindowsAndMessaging：win32.rs 的 MessageBoxW（GUI 子系统下无控制台，启动失败靠弹框反馈）
 # Win32_UI_Shell：win32.rs 的 ShellExecuteW（截图按钮用系统默认程序打开截图 URL）
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
 ] }
-rand = "0.9"
 anyhow = "1"
-# 软件ID清单 FTP 拉取（状态栏「软件ID」按钮）：default=[] 即纯 FTP 不带 TLS，
-# 避免把已裁掉的 TLS 栈又拉回来
-suppaftp = { version = "13.1", default-features = false }
-# 软件 ID 清单 S3 拉取（s3.rs）：私有内网 MinIO 等 S3 兼容存储，path-style + 纯
-# HTTP，default-features=false 关掉 TLS，与内网明文 MQTT/FTP 同策略（不引入 TLS 栈）
-ureq = { version = "2", default-features = false }
-# SigV4 签名（RustCrypto 系，纯 Rust 无 C 依赖，只用于 s3.rs）
-hmac = "0.12"
-sha2 = "0.10"
+# 软件 ID 清单：FTP 客户端自实现（src/ftp.rs），不再依赖 suppaftp / regex / ureq / chrono / rand
 
 [build-dependencies]
 # 把 assets/app.ico 嵌入 exe 资源（build.rs，仅 Windows 目标）

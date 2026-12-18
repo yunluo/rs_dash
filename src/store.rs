@@ -94,19 +94,6 @@ pub struct Settings {
     pub ftp_user: String,
     /// FTP 密码（原版为 base64 硬编码；此处存明文，db/ 不入库）
     pub ftp_pass: String,
-    /// 软件 ID 清单来源："ftp"（默认）或 "s3"；其他值按 ftp 处理
-    pub ids_source: String,
-    /// S3 endpoint，如 http://10.89.48.101:9000（不带 scheme 默认 http；
-    /// 本构建按内网明文策略无 TLS 栈，显式 https 会在拉取时报错）
-    pub s3_endpoint: String,
-    /// S3 桶名（path-style：http://endpoint/bucket/）
-    pub s3_bucket: String,
-    /// S3 根前缀（其下按厂别分子前缀），如 pypi/log
-    pub s3_prefix: String,
-    /// S3 AccessKey（与 ak 均空时按匿名请求，不发 Authorization）
-    pub s3_ak: String,
-    /// S3 SecretKey（与 ftp_pass 同策略：明文存 db/，不入库）
-    pub s3_sk: String,
 }
 
 impl Default for Settings {
@@ -121,12 +108,6 @@ impl Default for Settings {
             ftp_user: "nidecuser".to_string(),
             // 原版 myevent.py 硬编码 base64 "YXZhcnk4OCE=" 的解码值
             ftp_pass: "Avary88!".to_string(),
-            ids_source: String::new(), // 空 = ftp（缺省维持 FTP 行为不变）
-            s3_endpoint: String::new(),
-            s3_bucket: String::new(),
-            s3_prefix: "pypi/log".to_string(),
-            s3_ak: String::new(),
-            s3_sk: String::new(),
         }
     }
 }
@@ -416,7 +397,6 @@ mod tests {
             ftp_base_path: "/pypi/log".into(),
             ftp_user: "u1".into(),
             ftp_pass: "p1".into(),
-            ..Settings::default()
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
@@ -425,6 +405,16 @@ mod tests {
         let legacy = Settings::load(&path);
         assert_eq!(legacy.host, "10.0.0.1");
         assert_eq!(legacy.port, 1883);
+        // 含已移除 S3 字段的旧设置文件：未知字段忽略，FTP 配置照常读取
+        std::fs::write(
+            &path,
+            r#"{"host":"10.0.0.2","ids_source":"s3","s3_endpoint":"http://x:9000","ftp_host":"10.3.3.3"}"#,
+        )
+        .unwrap();
+        let old_s3 = Settings::load(&path);
+        assert_eq!(old_s3.host, "10.0.0.2");
+        assert_eq!(old_s3.ftp_host, "10.3.3.3");
+        assert_eq!(old_s3.port, 1883);
         // 损坏文件 → 回落默认
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());

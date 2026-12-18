@@ -58,7 +58,7 @@ struct Settings {
     client_id: String,
     username: String,
     password: String,
-    /// 软件 ID 清单来源：FTP（true）/ S3（false）。
+    /// 软件 ID 清单来源模拟项（探针示例保留的界面占位字段）。
     from_ftp: bool,
 }
 
@@ -170,7 +170,11 @@ impl Probe {
     /// 收下一条消息：截断 payload、计数、超出上限时丢最旧的。
     fn push(&mut self, topic: String, payload: String, sent: bool) {
         let payload = truncate_payload(payload);
-        let time = chrono::Local::now().format("%H:%M:%S").to_string();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() % 86400)
+            .unwrap_or(0);
+        let time = format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60);
         if sent {
             self.sent += 1;
         } else {
