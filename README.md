@@ -38,7 +38,7 @@ cargo test                          # 单元测试
 
 | 档位 | 体积 | 说明 |
 |---|---|---|
-| `release`（默认，fat LTO + opt-level=z + panic=abort） | ≈3.6 MB（3,595,776 字节） | 渲染 CPU 约 +15%；**worker 线程 panic 直接退出进程**，不再弹「MQTT 线程已停止」 |
+| `release`（默认，fat LTO + opt-level=z + panic=abort） | ≈3.6 MB（3,602,432 字节） | 渲染 CPU 约 +15%；**worker 线程 panic 直接退出进程**，不再弹「MQTT 线程已停止」 |
 | `release-safe`（fat LTO + opt-level=s，panic 展开） | ≈5.0 MB（5,017,600 字节） | 行为与旧版一致：worker panic 会被 `catch_unwind` 转成提示框 |
 
 体积控制：FTP 客户端（`src/ftp.rs`）、本地时间工具（`src/time_util.rs`）均为自实现，
