@@ -8,7 +8,7 @@ use crate::state::AppState;
 use crate::widgets::{
     command_panel, dialogs, message_log, publish_bar, status_bar, topic_search,
 };
-use cpui::{App, AppControl, IconName, Ui};
+use cpui::{App, AppControl, IconName, Key, Shortcut, Ui};
 use std::sync::mpsc::Receiver;
 
 // 全局动作（快捷键绑定在 `Options::keymap` 上）。
@@ -45,6 +45,15 @@ pub struct RootApp {
     fullscreen: bool,
     /// 菜单「全屏显示/退出全屏」的切换请求，下一帧帧首应用
     pending_fullscreen: Option<bool>,
+    /// 布局采用的全屏状态。`set_fullscreen` 是「帧后才生效」的请求：
+    /// 等窗口尺寸真的变化（第一帧 resize 到达）才翻转，让标题栏显隐、
+    /// 分栏高度与窗口几何始终处于同一状态，进入/退出的过渡帧不再错位
+    visual_fullscreen: bool,
+    /// 上一帧的窗口逻辑尺寸（用于观察 resize 到达）
+    last_win_size: Option<(f32, f32)>,
+    /// 上一帧输入里是否按着 F11：winit 的按键重复（按住不放 ~30Hz 连发
+    /// Pressed 事件）会被 cpui 当成新的按下，不做边沿检测会反复切换全屏
+    f11_was_down: bool,
     /// 最近一次写盘的窗口/界面状态（db/ui_state.json）
     last_saved_ui: crate::store::UiState,
     /// 上次检查/写盘时间（节流到约 1s 一次）
@@ -75,6 +84,9 @@ impl RootApp {
             bridge_started: false,
             fullscreen: false,
             pending_fullscreen: None,
+            visual_fullscreen: false,
+            last_win_size: None,
+            f11_was_down: false,
             last_saved_ui: crate::store::UiState::default(),
             last_save_at: None,
             pending_maximized: false,
@@ -95,7 +107,9 @@ impl RootApp {
         let (w, h) = ui.window_size();
         let maximized = ui.window_maximized();
         let mut saved = self.last_saved_ui.clone();
-        if !self.fullscreen {
+        // 全屏（含已请求退出、窗口还没恢复的过渡帧）不采集几何：
+        // 此刻窗口尺寸是屏幕尺寸、位置是 0,0，写入会把下次启动窗口撑满屏幕
+        if !self.fullscreen && !self.visual_fullscreen {
             if !maximized {
                 if w.is_finite() && w >= 1.0 {
                     saved.width = w.clamp(crate::store::UiState::MIN_WIDTH, 10000.0);
@@ -475,21 +489,38 @@ impl App for RootApp {
         // 每秒重画一帧：状态栏的时长/速率读数（原 gpui 版是 1s 定时器任务）
         ui.request_repaint_after(std::time::Duration::from_secs(1));
 
+        // 观察窗口实际尺寸：set_fullscreen 在帧后才生效，窗口尺寸真的变化
+        // （第一帧 resize 到达）时才把布局用的全屏状态翻转过去
+        let (win_w, win_h) = ui.window_size();
+        if self.last_win_size != Some((win_w, win_h)) {
+            self.last_win_size = Some((win_w, win_h));
+            if self.fullscreen != self.visual_fullscreen {
+                self.visual_fullscreen = self.fullscreen;
+            }
+        }
         // 全屏切换：菜单请求（上一帧记下）与 F11 快捷键
         if let Some(on) = self.pending_fullscreen.take() {
             self.apply_fullscreen(ui, on);
         }
-        // 全局快捷键
-        if ui.action(Action::ToggleFullscreen) {
+        // F11 只在「上一帧没有 F11」的边沿触发：按住不放时 winit 以 ~30Hz
+        // 连发重复按键事件，cpui 不区分 repeat，不过滤会反复切换全屏（乱闪）
+        let f11_down = ui
+            .input()
+            .shortcuts
+            .iter()
+            .any(|&s| s == Shortcut::new(Key::F11));
+        if ui.action(Action::ToggleFullscreen) && !self.f11_was_down {
             let on = !self.fullscreen;
             self.apply_fullscreen(ui, on);
         }
+        self.f11_was_down = f11_down;
         if ui.action(Action::OpenTopicSearch) {
             topic_search::open(ui);
         }
 
-        // 全屏时隐藏自绘标题栏（系统全屏没有标题栏，菜单栏/状态栏保留）
-        if !self.fullscreen {
+        // 全屏时隐藏自绘标题栏（系统全屏没有标题栏，菜单栏/状态栏保留）；
+        // 以观察到的窗口状态为准，而不是切换请求，过渡帧不闪烁
+        if !self.visual_fullscreen {
             self.title_bar(ui);
         }
         self.menu_bar(ui);
@@ -523,7 +554,7 @@ impl App for RootApp {
                 const SPLIT_HANDLE_H: f32 = 5.0;
 
                 let (win_w, win_h) = ui.window_size();
-                let title_h = if self.fullscreen { 0.0 } else { TITLE_BAR_H };
+                let title_h = if self.visual_fullscreen { 0.0 } else { TITLE_BAR_H };
                 let total_h =
                     (win_h - title_h - MENU_BAR_H - status_bar::height(win_w)).max(0.0);
                 let publish_min = publish_bar::min_height(ui);
