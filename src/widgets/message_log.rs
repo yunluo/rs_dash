@@ -804,6 +804,9 @@ fn line_runs(line: &LogLine, sel: Option<(usize, usize)>) -> Vec<(usize, usize, 
 }
 
 /// 渲染一行（按样式分段上色 + 选区底色）。
+///
+/// 无选区时走零分配快速路径：直接按 `line.segs` 绘制（可见行每帧都会走这里）；
+/// 只有存在非空选区时才调用 [`line_runs`] 切分区间。
 fn render_line(
     ui: &mut Ui<'_>,
     line: &LogLine,
@@ -815,11 +818,41 @@ fn render_line(
 ) {
     let sent_color = t.accent;
     let recv_color = t.success;
+    let len = line.text.len();
+    // 钳制选区并忽略空选区：空选区同样走无分配路径
+    let sel = sel.and_then(|(a, b)| {
+        let a = a.min(len);
+        let b = b.min(len);
+        (a < b).then_some((a, b))
+    });
     // 选区底色：主题选中色与前景色轻混，和搜索命中黄/橙区分开
     let sel_bg = t.selection.mix(t.foreground, 0.22);
-    let runs = line_runs(line, sel);
     ui.rich_text::<()>(|rt| {
-        for (a, b, style, selected) in runs {
+        let Some((sa, sb)) = sel else {
+            let mut pos = 0usize;
+            for &(a, b, style) in &line.segs {
+                if a > pos {
+                    rt.text(&line.text[pos..a]).mono();
+                }
+                let run = rt.text(&line.text[a..b]).mono();
+                let run = match style {
+                    SegStyle::Muted => run.muted(),
+                    SegStyle::Dir(sent) => {
+                        run.text_color(if sent { sent_color } else { recv_color })
+                    }
+                    SegStyle::Normal => run,
+                    SegStyle::Match => run.bg(hl_bg).text_color(hl_fg),
+                    SegStyle::Dim => run.text_color(t.border),
+                };
+                let _ = run;
+                pos = b;
+            }
+            if pos < len {
+                rt.text(&line.text[pos..]).mono();
+            }
+            return;
+        };
+        for (a, b, style, selected) in line_runs(line, Some((sa, sb))) {
             let run = rt.text(&line.text[a..b]).mono();
             let run = match style {
                 SegStyle::Muted => run.muted(),
