@@ -17,7 +17,7 @@
 use crate::bridge::MqttHandle;
 use crate::state::{AppState, ConnState, DraftFill, MsgEntry};
 use crate::widgets::publish_bar::{do_publish, PublishNotice};
-use cpui::{Color, Font, FontSystem, Response, Ui};
+use cpui::{Color, CursorIcon, Font, FontSystem, Key, Response, TextDirection, Ui};
 use std::collections::{HashMap, VecDeque};
 
 /// 方向过滤
@@ -48,6 +48,50 @@ pub enum SegStyle {
 pub struct LogLine {
     text: String,
     segs: Vec<(usize, usize, SegStyle)>,
+    /// 是否为同一物理行的软换行续行（复制选区时续行间不补换行）
+    soft_wrap: bool,
+}
+
+/// 日志文本选区端点：显示行号 + 行内字节偏移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPos {
+    row: usize,
+    byte: usize,
+}
+
+/// 自由复制选区：anchor 是起点（按下位置），cursor 是活动端（拖动/Shift+点击）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextSelection {
+    anchor: TextPos,
+    cursor: TextPos,
+}
+
+impl TextSelection {
+    /// 按文档顺序返回 (起点, 终点)。
+    fn ordered(self) -> (TextPos, TextPos) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.anchor == self.cursor
+    }
+
+    /// 本行内被选中的字节区间（相对行文本）；无交集返回 None。
+    fn range_in_row(self, row: usize, line_len: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.ordered();
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let a = if row == start.row { start.byte } else { 0 };
+        let b = if row == end.row { end.byte } else { line_len };
+        let a = a.min(line_len);
+        let b = b.min(line_len);
+        (a < b).then_some((a, b))
+    }
 }
 
 /// 可见消息的渲染行窗口缓存：只为最近显示过的少量消息保留折行文本，
@@ -232,8 +276,15 @@ pub struct MessageLogView {
     widths: HashMap<char, f32>,
     /// 右键菜单指向的消息快照（菜单打开期间保持不变）
     context_entry: Option<MsgEntry>,
+    /// 日志文本选区（拖动/双击/三击/Ctrl+C 自由复制）
+    selection: Option<TextSelection>,
+    /// 主键按下后正在拖选
+    selecting: bool,
     /// 右键「重发」被拦截时的提示（由 RootApp 转交 DialogsView 弹窗）
     pub pending_notice: Option<PublishNotice>,
+    /// 上一帧日志列表矩形（仅无头测试用来定位指针）
+    #[cfg(test)]
+    last_list_rect: Option<cpui::Rect>,
 }
 
 impl Default for MessageLogView {
@@ -249,7 +300,11 @@ impl Default for MessageLogView {
             cache_key: None,
             widths: HashMap::new(),
             context_entry: None,
+            selection: None,
+            selecting: false,
             pending_notice: None,
+            #[cfg(test)]
+            last_list_rect: None,
         }
     }
 }
@@ -401,7 +456,10 @@ fn build_lines(
     let mut lines = Vec::new();
     for (idx, phys) in block.split('\n').enumerate() {
         let base = phys_start(block, idx);
-        for (a, b) in wrap_ranges(fs, font, phys, base, max_w, widths) {
+        for (piece, (a, b)) in wrap_ranges(fs, font, phys, base, max_w, widths)
+            .into_iter()
+            .enumerate()
+        {
             let text = block[a..b].to_string();
             let segs = spans
                 .iter()
@@ -415,7 +473,11 @@ fn build_lines(
                     }
                 })
                 .collect();
-            lines.push(LogLine { text, segs });
+            lines.push(LogLine {
+                text,
+                segs,
+                soft_wrap: piece > 0,
+            });
         }
     }
     lines
@@ -583,6 +645,7 @@ fn sync_cache(
     let widths = &mut view.widths;
     // 头部裁剪：state 丢弃了最旧的消息
     if let Some(first) = state.entries.front() {
+        let mut trimmed = false;
         while let Some(&cid) = cache.ids.front() {
             if cid < first.id {
                 let n = cache.counts.pop_front().unwrap_or(0);
@@ -590,12 +653,20 @@ fn sync_cache(
                 cache.ids.pop_front();
                 cache.total_lines = cache.total_lines.saturating_sub(n);
                 cache.rendered.remove(cid);
+                trimmed = true;
             } else {
                 break;
             }
         }
+        if trimmed {
+            // 行号整体前移，旧选区已不对应原文
+            view.selection = None;
+            view.selecting = false;
+        }
     } else {
         cache.clear();
+        view.selection = None;
+        view.selecting = false;
         return;
     }
     // 尾部追加
@@ -642,6 +713,9 @@ fn rebuild_cache(
     let filter_mode = view.filter_mode;
     let json_fmt = view.json_fmt;
     let query = view.query.clone();
+    // 查询/过滤/字号/换行宽度变化后行号整体改变，旧选区作废
+    view.selection = None;
+    view.selecting = false;
     let cache = &mut view.cache;
     let widths = &mut view.widths;
     cache.clear();
@@ -670,38 +744,97 @@ fn rebuild_cache(
     view.cache_key = Some(key.clone());
 }
 
-/// 渲染一行（按样式分段上色）。
-fn render_line(ui: &mut Ui<'_>, line: &LogLine, t: &cpui::Theme, hl_bg: Color, hl_fg: Color) {
+/// 把一行按「样式分段 + 选区边界」切成不重叠的连续区间：
+/// 每段返回 (起, 止, 样式, 是否选中)。选区与样式分段互不干扰，
+/// 命中高亮（Match）与选区底色可同时生效。
+fn line_runs(line: &LogLine, sel: Option<(usize, usize)>) -> Vec<(usize, usize, SegStyle, bool)> {
+    let len = line.text.len();
+    // 样式分段：先按 segs 铺满整行（未覆盖的空隙按 Normal 处理）
+    let mut styled: Vec<(usize, usize, SegStyle)> = Vec::new();
+    let mut pos = 0usize;
+    for &(a, b, st) in &line.segs {
+        let a = a.min(len);
+        let b = b.min(len);
+        if a > pos {
+            styled.push((pos, a, SegStyle::Normal));
+        }
+        if b > a {
+            styled.push((a, b, st));
+        }
+        pos = pos.max(b);
+    }
+    if pos < len {
+        styled.push((pos, len, SegStyle::Normal));
+    }
+    if len == 0 {
+        return Vec::new();
+    }
+    let sel = sel.and_then(|(a, b)| {
+        let a = a.min(len);
+        let b = b.min(len);
+        (a < b).then_some((a, b))
+    });
+    let Some((sa, sb)) = sel else {
+        return styled.into_iter().map(|(a, b, st)| (a, b, st, false)).collect();
+    };
+    // 用样式边界 ∪ 选区边界切分：每段要么整体选中，要么整体未选中
+    let mut cuts = vec![0usize, len, sa, sb];
+    for &(a, b, _) in &styled {
+        cuts.push(a);
+        cuts.push(b);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = Vec::with_capacity(cuts.len());
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a >= b {
+            continue;
+        }
+        let mid = (a + b) / 2;
+        let st = styled
+            .iter()
+            .find(|&&(x, y, _)| x <= mid && mid < y)
+            .map(|&(_, _, st)| st)
+            .unwrap_or(SegStyle::Normal);
+        let selected = a >= sa && b <= sb;
+        out.push((a, b, st, selected));
+    }
+    out
+}
+
+/// 渲染一行（按样式分段上色 + 选区底色）。
+fn render_line(
+    ui: &mut Ui<'_>,
+    line: &LogLine,
+    t: &cpui::Theme,
+    hl_bg: Color,
+    hl_fg: Color,
+    font_size: f32,
+    sel: Option<(usize, usize)>,
+) {
     let sent_color = t.accent;
     let recv_color = t.success;
+    // 选区底色：主题选中色与前景色轻混，和搜索命中黄/橙区分开
+    let sel_bg = t.selection.mix(t.foreground, 0.22);
+    let runs = line_runs(line, sel);
     ui.rich_text::<()>(|rt| {
-        let mut pos = 0usize;
-        for (a, b, style) in &line.segs {
-            if *a > pos {
-                rt.text(&line.text[pos..*a]).mono();
-            }
-            let run = rt.text(&line.text[*a..*b]).mono();
-            match style {
-                SegStyle::Muted => {
-                    run.muted();
-                }
+        for (a, b, style, selected) in runs {
+            let run = rt.text(&line.text[a..b]).mono();
+            let run = match style {
+                SegStyle::Muted => run.muted(),
                 SegStyle::Dir(sent) => {
-                    run.text_color(if *sent { sent_color } else { recv_color });
+                    run.text_color(if sent { sent_color } else { recv_color })
                 }
-                SegStyle::Normal => {}
-                SegStyle::Match => {
-                    run.bg(hl_bg).text_color(hl_fg);
-                }
-                SegStyle::Dim => {
-                    run.text_color(t.border);
-                }
-            }
-            pos = *b;
+                SegStyle::Normal => run,
+                SegStyle::Match => run.bg(hl_bg).text_color(hl_fg),
+                SegStyle::Dim => run.text_color(t.border),
+            };
+            // 选区底色在命中高亮之上覆盖，保持可见
+            let _ = if selected { run.bg(sel_bg) } else { run };
         }
-        if pos < line.text.len() {
-            rt.text(&line.text[pos..]).mono();
-        }
-    });
+    })
+    .text_size(font_size);
 }
 
 /// 日志视图（工具栏 + 列表 + 底部计数）。
@@ -957,12 +1090,15 @@ fn toolbar_clear_group(view: &mut MessageLogView, state: &mut AppState, ui: &mut
         view.widths.clear();
         view.widths.shrink_to_fit();
         view.context_entry = None;
+        view.selection = None;
+        view.selecting = false;
         view.nav_index = 0;
     }
 }
 
 /// 右键菜单动作
 enum ContextAction {
+    CopySelection,
     Fill,
     Resend,
     Blacklist,
@@ -994,6 +1130,132 @@ fn row_at_pointer(
     (row < line_count).then_some(row)
 }
 
+/// 把指针位置换算成日志文本位置：`clamp` 为 true 时允许指针拖出列表（行钳制到
+/// 首/末行），false 时只命中列表矩形内的位置。`content_left` 是行文字左缘
+/// （列表左缘 + 8px 内边距）。
+#[allow(clippy::too_many_arguments)]
+fn pointer_text_pos(
+    pointer: (f32, f32),
+    rect: cpui::Rect,
+    offset: f32,
+    row_h: f32,
+    line_count: usize,
+    clamp: bool,
+    content_left: f32,
+    cache: &mut LogCache,
+    widths: &mut HashMap<char, f32>,
+    entries: &VecDeque<MsgEntry>,
+    key: &CacheKey,
+    fs: &FontSystem,
+    font: Font,
+) -> Option<TextPos> {
+    if line_count == 0 || row_h <= 0.0 {
+        return None;
+    }
+    let row = if clamp {
+        let y = pointer.1 - rect.y + offset;
+        let row = (y.max(0.0) / row_h).floor() as usize;
+        row.min(line_count - 1)
+    } else {
+        row_at_pointer(pointer, rect, offset, row_h, line_count)?
+    };
+    let text = cache
+        .line_at(row, entries, key, fs, font, widths)
+        .map(|l| l.text)
+        .unwrap_or_default();
+    let local_x = pointer.0 - content_left;
+    let byte = if text.is_empty() {
+        0
+    } else {
+        fs.index_at(font, &text, TextDirection::Ltr, local_x)
+            .min(text.len())
+    };
+    Some(TextPos { row, byte })
+}
+
+/// 取选区对应的纯文本：行间补换行，但软换行的续行之间不补（还原物理行）。
+#[allow(clippy::too_many_arguments)]
+fn selection_text(
+    selection: TextSelection,
+    cache: &mut LogCache,
+    widths: &mut HashMap<char, f32>,
+    entries: &VecDeque<MsgEntry>,
+    key: &CacheKey,
+    fs: &FontSystem,
+    font: Font,
+    line_count: usize,
+) -> String {
+    let (start, end) = selection.ordered();
+    if line_count == 0 || start.row >= line_count || selection.is_empty() {
+        return String::new();
+    }
+    let last_row = end.row.min(line_count - 1);
+    let mut out = String::new();
+    for row in start.row..=last_row {
+        let Some(line) = cache.line_at(row, entries, key, fs, font, widths) else {
+            continue;
+        };
+        if row > start.row && !line.soft_wrap {
+            out.push('\n');
+        }
+        if let Some((a, b)) = selection.range_in_row(row, line.text.len()) {
+            out.push_str(&line.text[a..b]);
+        }
+    }
+    out
+}
+
+/// 是否为可双击选中的「词」字符（字母数字/下划线；CJK 也算字母数字）。
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// 双击选词：返回 `byte` 所在词的字节区间（标点按连续标点、空白按单字符）。
+fn word_range_at(text: &str, byte: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut at = byte.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let idx = if at == text.len() {
+        text.char_indices().last().map(|(i, _)| i).unwrap_or(0)
+    } else {
+        at
+    };
+    let ch = text[idx..].chars().next().unwrap_or(' ');
+    let word = is_word_char(ch);
+    let same_kind = |c: char| {
+        if word {
+            is_word_char(c)
+        } else {
+            !c.is_whitespace() && !is_word_char(c)
+        }
+    };
+    let mut start = idx;
+    while start > 0 {
+        let Some((prev, c)) = text[..start].char_indices().last() else {
+            break;
+        };
+        if same_kind(c) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx + ch.len_utf8();
+    while end < text.len() {
+        let c = text[end..].chars().next().unwrap_or(' ');
+        if same_kind(c) {
+            end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
 /// 日志列表（固定行高的虚拟列表）。
 fn render_list(
     view: &mut MessageLogView,
@@ -1022,6 +1284,8 @@ fn render_list(
 
     let line_count = view.cache.total_lines;
     let row_h = (view.font_size * 1.45).max(14.0);
+    let font_size = view.font_size;
+    let selection = view.selection;
     // 默认始终自动滚动到最新消息（新消息到达时保持贴底；用户手动上滚后不强行拉回）
     let list = ui
         .list(line_count)
@@ -1036,9 +1300,10 @@ fn render_list(
             cache.line_at(row, entries, &key, fs, font, widths)
         };
         if let Some(line) = line {
+            let sel = selection.and_then(|s| s.range_in_row(row, line.text.len()));
             // 左侧留白 8px（原版日志行的 px_2）
             ui.row().w_fill().px(8.0).children(|ui| {
-                render_line(ui, &line, &t, hl_bg, hl_fg);
+                render_line(ui, &line, &t, hl_bg, hl_fg, font_size, sel);
             });
         }
     });
@@ -1060,6 +1325,156 @@ fn render_list(
         ui.set_scroll_offset(&resp, off + page * row_h);
     }
 
+    // —— 文本自由复制：按下拖选 / 双击选词 / 三击选行 / Ctrl+A 全选 / Ctrl+C 复制 ——
+    let rect = resp.rect();
+    #[cfg(test)]
+    {
+        view.last_list_rect = Some(rect);
+    }
+    let off = ui.scroll_offset(&resp);
+    let content_left = rect.x + 8.0;
+    let pointer = ui.input().pointer;
+    // 悬停在日志正文上显示文本光标（右侧 10px 留给滚动条）
+    if resp.hovered()
+        && pointer.is_some_and(|p| p.0 <= rect.right() - 10.0)
+    {
+        ui.set_cursor(CursorIcon::Text);
+    }
+    let fs = ui.font_system().clone();
+    if line_count > 0 {
+        // 按下：在列表正文区域开始新选区（右侧 10px 留给滚动条，不触发选择）
+        if resp.hovered() && ui.input().pressed {
+            if let Some(p) = pointer.filter(|p| p.0 <= rect.right() - 10.0) {
+                let pos = pointer_text_pos(
+                    p,
+                    rect,
+                    off,
+                    row_h,
+                    line_count,
+                    false,
+                    content_left,
+                    &mut view.cache,
+                    &mut view.widths,
+                    entries,
+                    &key,
+                    &fs,
+                    font,
+                );
+                if let Some(pos) = pos {
+                    let extend = ui.input().shift;
+                    if extend {
+                        if let Some(sel) = &mut view.selection {
+                            sel.cursor = pos;
+                        } else {
+                            view.selection = Some(TextSelection {
+                                anchor: pos,
+                                cursor: pos,
+                            });
+                        }
+                    } else {
+                        view.selection = Some(TextSelection {
+                            anchor: pos,
+                            cursor: pos,
+                        });
+                    }
+                    view.selecting = true;
+                }
+            }
+        }
+        // 拖动：扩展选区（指针可拖出列表，行/字节自动钳制）
+        if view.selecting && ui.input().down {
+            if let Some(p) = pointer {
+                let pos = pointer_text_pos(
+                    p,
+                    rect,
+                    off,
+                    row_h,
+                    line_count,
+                    true,
+                    content_left,
+                    &mut view.cache,
+                    &mut view.widths,
+                    entries,
+                    &key,
+                    &fs,
+                    font,
+                );
+                if let (Some(pos), Some(sel)) = (pos, &mut view.selection) {
+                    sel.cursor = pos;
+                }
+            }
+        }
+        // 松开：双击选词、三击选行；单击且无选区则清空
+        if ui.input().released && view.selecting {
+            view.selecting = false;
+            if resp.clicked() {
+                let clicks = resp.clicks();
+                if clicks >= 2 {
+                    if let Some(sel) = view.selection {
+                        let pos = sel.cursor;
+                        if clicks >= 3 {
+                            // 三击：整行
+                            view.selection = Some(TextSelection {
+                                anchor: TextPos { row: pos.row, byte: 0 },
+                                cursor: TextPos {
+                                    row: pos.row,
+                                    byte: usize::MAX,
+                                },
+                            });
+                        } else if let Some(line) = view.cache.line_at(
+                            pos.row,
+                            entries,
+                            &key,
+                            &fs,
+                            font,
+                            &mut view.widths,
+                        ) {
+                            let (a, b) = word_range_at(&line.text, pos.byte);
+                            view.selection = Some(TextSelection {
+                                anchor: TextPos { row: pos.row, byte: a },
+                                cursor: TextPos { row: pos.row, byte: b },
+                            });
+                        }
+                    }
+                } else if view.selection.is_some_and(|s| s.is_empty()) {
+                    view.selection = None;
+                }
+            } else if view.selection.is_some_and(|s| s.is_empty()) {
+                view.selection = None;
+            }
+        }
+        // Ctrl+A 全选 / Ctrl+C 复制（输入框聚焦时这些键已被输入框优先消费）
+        if ui.key_pressed(Key::SelectAll) {
+            view.selection = Some(TextSelection {
+                anchor: TextPos { row: 0, byte: 0 },
+                cursor: TextPos {
+                    row: line_count - 1,
+                    byte: usize::MAX,
+                },
+            });
+        }
+        if ui.key_pressed(Key::Copy) {
+            if let Some(sel) = view.selection.filter(|s| !s.is_empty()) {
+                let text = selection_text(
+                    sel,
+                    &mut view.cache,
+                    &mut view.widths,
+                    entries,
+                    &key,
+                    &fs,
+                    font,
+                    line_count,
+                );
+                if !text.is_empty() {
+                    ui.copy_text(text);
+                }
+            }
+        }
+    } else if ui.input().pressed || ui.input().released {
+        view.selection = None;
+        view.selecting = false;
+    }
+
     // 右键定位消息 + 上下文菜单（复制主题/载荷、填入发布栏、重发）。
     // 列表响应只告诉「列表内发生了右键」，用指针坐标换算显示行再映射到消息。
     if resp.secondary_clicked() {
@@ -1078,6 +1493,11 @@ fn render_list(
     if let Some(entry) = view.context_entry.clone() {
         let chosen = ui.context_menu(&resp).children(|ui| {
             let mut action = None;
+            if view.selection.is_some_and(|s| !s.is_empty())
+                && ui.menu_item("复制选中内容").clicked()
+            {
+                action = Some(ContextAction::CopySelection);
+            }
             if ui.menu_item("复制主题").clicked() {
                 ui.copy_text(entry.topic.clone());
             }
@@ -1099,6 +1519,24 @@ fn render_list(
         });
         match chosen {
             None => view.context_entry = None,
+            Some(Some(ContextAction::CopySelection)) => {
+                if let Some(sel) = view.selection.filter(|s| !s.is_empty()) {
+                    let fs = ui.font_system();
+                    let text = selection_text(
+                        sel,
+                        &mut view.cache,
+                        &mut view.widths,
+                        entries,
+                        &key,
+                        fs,
+                        font,
+                        line_count,
+                    );
+                    if !text.is_empty() {
+                        ui.copy_text(text);
+                    }
+                }
+            }
             Some(Some(ContextAction::Fill)) => {
                 state.draft = Some(DraftFill {
                     topic: Some(entry.topic.clone()),
@@ -1250,5 +1688,341 @@ mod tests {
         assert_eq!(row_at_pointer((10.0, 5.0), rect, 0.0, 20.0, 10), None);
         assert_eq!(row_at_pointer((10.0, 35.0), rect, 0.0, 20.0, 1), None);
         assert_eq!(row_at_pointer((10.0, 35.0), rect, 0.0, 0.0, 10), None);
+    }
+
+    #[test]
+    fn text_selection_range_in_row_clamps_and_orders() {
+        // 反向拖选（anchor 在后、cursor 在前）应按文档顺序归一
+        let sel = TextSelection {
+            anchor: TextPos { row: 2, byte: 4 },
+            cursor: TextPos { row: 0, byte: 2 },
+        };
+        assert_eq!(sel.ordered().0, TextPos { row: 0, byte: 2 });
+        assert_eq!(sel.ordered().1, TextPos { row: 2, byte: 4 });
+        assert!(!sel.is_empty());
+        // 首行：从 2 到行尾；中间行：整行；末行：0..4；范围外 None
+        assert_eq!(sel.range_in_row(0, 10), Some((2, 10)));
+        assert_eq!(sel.range_in_row(1, 7), Some((0, 7)));
+        assert_eq!(sel.range_in_row(2, 10), Some((0, 4)));
+        assert_eq!(sel.range_in_row(3, 10), None);
+        // 字节偏移超过行长度时钳制
+        let over = TextSelection {
+            anchor: TextPos { row: 0, byte: 0 },
+            cursor: TextPos { row: 0, byte: usize::MAX },
+        };
+        assert_eq!(over.range_in_row(0, 5), Some((0, 5)));
+        // 空选区不选中任何东西
+        let empty = TextSelection {
+            anchor: TextPos { row: 1, byte: 3 },
+            cursor: TextPos { row: 1, byte: 3 },
+        };
+        assert!(empty.is_empty());
+        assert_eq!(empty.range_in_row(1, 10), None);
+    }
+
+    #[test]
+    fn line_runs_split_at_selection_boundaries() {
+        let line = LogLine {
+            text: "abcXYZdef".to_string(),
+            segs: vec![
+                (0, 3, SegStyle::Muted),
+                (3, 6, SegStyle::Match),
+                (6, 9, SegStyle::Normal),
+            ],
+            soft_wrap: false,
+        };
+        // 选区跨过样式边界 2..8：输出区间连续、覆盖整行，且每段要么全选要么全不选
+        let runs = line_runs(&line, Some((2, 8)));
+        assert_eq!(runs.first().unwrap().0, 0);
+        assert_eq!(runs.last().unwrap().1, 9);
+        for w in runs.windows(2) {
+            assert_eq!(w[0].1, w[1].0, "区间必须连续无空隙");
+        }
+        for &(a, b, _, selected) in &runs {
+            assert_eq!(selected, a >= 2 && b <= 8, "选区标记错: {a}..{b}");
+            if selected {
+                assert!(a >= 2 && b <= 8);
+            }
+        }
+        // 选区外的命中高亮段仍是 Match，选区内保留 Match 但叠选区底色
+        assert!(runs
+            .iter()
+            .any(|&(a, b, st, sel)| a == 3 && b == 6 && st == SegStyle::Match && sel));
+        // 无选区：区间只按样式切分
+        let runs = line_runs(&line, None);
+        assert_eq!(
+            runs.iter().map(|&(a, b, st, sel)| (a, b, st, sel)).collect::<Vec<_>>(),
+            vec![
+                (0, 3, SegStyle::Muted, false),
+                (3, 6, SegStyle::Match, false),
+                (6, 9, SegStyle::Normal, false),
+            ]
+        );
+        // 空行不产生区间
+        let empty = LogLine {
+            text: String::new(),
+            segs: Vec::new(),
+            soft_wrap: false,
+        };
+        assert!(line_runs(&empty, Some((0, 5))).is_empty());
+    }
+
+    #[test]
+    fn word_range_at_picks_word_under_byte() {
+        let text = "cmd:sysinfo ok";
+        assert_eq!(word_range_at(text, 0), (0, 3));
+        assert_eq!(word_range_at(text, 4), (4, 11));
+        assert_eq!(word_range_at(text, 12), (12, 14));
+        // 标点按连续标点成词
+        assert_eq!(word_range_at(text, 3), (3, 4));
+        // 中文按连续 CJK 成词
+        assert_eq!(word_range_at("响应结果:成功", 0), (0, 12));
+        assert_eq!(word_range_at("响应结果:成功", 13), (13, 19));
+        // 越界字节钳制到行尾
+        assert_eq!(word_range_at(text, 999), (12, 14));
+        // 空串
+        assert_eq!(word_range_at("", 5), (0, 0));
+    }
+
+    #[test]
+    fn selection_text_joins_rows_and_soft_wraps() {
+        use cpui::{Font, FontSet, FontSystem};
+        let fs = FontSystem::new(&FontSet::default()).expect("字体系统");
+        let font = Font::mono(12.0);
+        let mut widths = std::collections::HashMap::new();
+        // 两条消息：第一条 payload 会软换行，第二条是单行
+        let long = "x".repeat(200);
+        let mut entries = std::collections::VecDeque::new();
+        entries.push_back(entry(1, false, &long));
+        entries.push_back(entry(2, true, "hi"));
+        let key = CacheKey {
+            query: String::new(),
+            dir: DirFilter::All,
+            filter_mode: true,
+            font_size: 12.0,
+            json_fmt: false,
+            wrap_width: 300.0,
+        };
+        let mut cache = LogCache::new();
+        let mut lines = Vec::new();
+        for e in &entries {
+            let (ls, _) = message_lines(e, "", false, &fs, font, key.wrap_width, &mut widths);
+            lines.push(ls.len());
+            cache.ids.push_back(e.id);
+            cache.counts.push_back(ls.len());
+            cache.hits.push_back(0);
+            cache.total_lines += ls.len();
+        }
+        assert!(lines[0] > 3, "长 payload 应软换行为多行");
+        // 选第一条消息的整段：软换行续行之间不补换行，行尾直接拼接
+        let sel = TextSelection {
+            anchor: TextPos { row: 0, byte: 0 },
+            cursor: TextPos {
+                row: lines[0] - 1,
+                byte: usize::MAX,
+            },
+        };
+        let total = cache.total_lines;
+        let text = selection_text(
+            sel,
+            &mut cache,
+            &mut widths,
+            &entries,
+            &key,
+            &fs,
+            font,
+            total,
+        );
+        assert!(text.contains("smoke/log"), "应包含头部主题");
+        assert!(text.contains(&long), "软换行拼回应还原完整 payload");
+        assert!(!text.contains("hi"), "不应跨到第二条消息");
+        // 选两行头部 + payload 开头（跨物理行）：物理行之间补 \n
+        let sel = TextSelection {
+            anchor: TextPos { row: 0, byte: 0 },
+            cursor: TextPos { row: 1, byte: 2 },
+        };
+        let text = selection_text(
+            sel,
+            &mut cache,
+            &mut widths,
+            &entries,
+            &key,
+            &fs,
+            font,
+            total,
+        );
+        assert!(text.starts_with("[2026-12-04 12:00:00] ← smoke/log\nxx"), "物理行间应有换行: {text:?}");
+        // 空选区返回空串
+        let empty = TextSelection {
+            anchor: TextPos { row: 0, byte: 3 },
+            cursor: TextPos { row: 0, byte: 3 },
+        };
+        assert!(selection_text(
+            empty,
+            &mut cache,
+            &mut widths,
+            &entries,
+            &key,
+            &fs,
+            font,
+            total
+        )
+        .is_empty());
+    }
+
+    /// 无头交互测试载体：把 `message_log::render` 当成一个 App 跑。
+    struct LogApp {
+        view: MessageLogView,
+        state: AppState,
+        mqtt: MqttHandle,
+        _req_rx: async_channel::Receiver<crate::bridge::MqttRequest>,
+    }
+
+    impl cpui::App for LogApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            super::render(&mut self.view, &mut self.state, &mut self.mqtt, ui);
+        }
+    }
+
+    struct LogDriver {
+        r: cpui::Offscreen,
+        ctx: cpui::Context,
+        app: LogApp,
+        start: std::time::Instant,
+        ms: u64,
+    }
+
+    impl LogDriver {
+        fn new(payload: &str) -> LogDriver {
+            let (tx, rx) = async_channel::unbounded();
+            let mut state = AppState::new_for_test();
+            state.push_entry("smoke/log".to_string(), payload.to_string(), false);
+            state.push_entry("smoke/log".to_string(), "second".to_string(), true);
+            let app = LogApp {
+                view: MessageLogView::new(),
+                state,
+                mqtt: MqttHandle::new(tx),
+                _req_rx: rx,
+            };
+            let mut d = LogDriver {
+                r: cpui::Offscreen::new(800.0, 400.0, 1.0).unwrap(),
+                ctx: cpui::Context::new(cpui::Theme::dark()),
+                app,
+                start: std::time::Instant::now(),
+                ms: 0,
+            };
+            d.frame();
+            d.frame();
+            d
+        }
+
+        fn frame(&mut self) -> cpui::FrameOutput {
+            self.ms += 16;
+            self.ctx.input.time = Some(self.start + std::time::Duration::from_millis(self.ms));
+            self.ctx.frame(&mut self.r, &mut self.app)
+        }
+
+        fn rect(&self) -> cpui::Rect {
+            self.app.view.last_list_rect.expect("日志列表已布局")
+        }
+
+        /// 显示行 `row` 的中心 y（无滚动时）
+        fn row_y(&self, row: usize) -> f32 {
+            let rect = self.rect();
+            rect.y + (row as f32 + 0.5) * (self.app.view.font_size * 1.45).max(14.0)
+        }
+
+        fn press(&mut self, at: (f32, f32)) -> cpui::FrameOutput {
+            self.ctx.input.pointer = Some(at);
+            self.ctx.input.pressed = true;
+            self.ctx.input.down = true;
+            self.frame()
+        }
+
+        fn release(&mut self) -> cpui::FrameOutput {
+            self.ctx.input.released = true;
+            self.ctx.input.down = false;
+            self.frame()
+        }
+
+        fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+            self.press(from);
+            self.ctx.input.pointer = Some(to);
+            self.frame();
+            self.release();
+        }
+
+        fn copy_key(&mut self) -> Option<String> {
+            self.ctx.input.push_key(cpui::Key::Copy);
+            self.frame().clipboard
+        }
+    }
+
+    #[test]
+    fn drag_select_then_ctrl_c_copies_selected_text() {
+        let mut d = LogDriver::new("hello world foo");
+        let rect = d.rect();
+        let left = rect.x + 8.0;
+        let before = d.r.snapshot().pixels.clone();
+        // 第 1 行是 payload；从行首拖到行尾以外（index_at 会钳制到行尾）
+        d.drag((left + 1.0, d.row_y(1)), (left + 500.0, d.row_y(1)));
+        // 选区底色应真的画到画面上（与拖选前相比有可观的像素变化）
+        let after = d.r.snapshot();
+        let changed = before
+            .iter()
+            .zip(after.pixels.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed >= 100, "拖选后应画出选区底色，变化像素仅 {changed}");
+        let copied = d.copy_key().expect("Ctrl+C 应写入剪贴板");
+        assert_eq!(copied, "hello world foo");
+    }
+
+    #[test]
+    fn drag_select_across_rows_keeps_physical_newline() {
+        let mut d = LogDriver::new("hello");
+        let rect = d.rect();
+        let left = rect.x + 8.0;
+        // 从头部行行首拖到 payload 行第 2 个字符
+        d.drag((left + 1.0, d.row_y(0)), (left + 10.0, d.row_y(1)));
+        let copied = d.copy_key().expect("Ctrl+C 应写入剪贴板");
+        assert!(
+            copied.starts_with('[') && copied.contains("] ← smoke/log\n"),
+            "跨物理行应保留换行: {copied:?}"
+        );
+        assert!(copied.ends_with("he") || copied.ends_with('h'), "应选到第二行开头: {copied:?}");
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_click_selects_row() {
+        let mut d = LogDriver::new("hello world foo");
+        let rect = d.rect();
+        let left = rect.x + 8.0;
+        let at = (left + 2.0, d.row_y(1));
+        // 双击选词
+        d.press(at);
+        d.release();
+        d.press(at);
+        d.release();
+        let copied = d.copy_key().expect("双击后 Ctrl+C 应复制单词");
+        assert_eq!(copied, "hello");
+        // 三击选整行（连续点击间隔 16ms 内，仍在双击时间窗内）
+        d.press(at);
+        d.release();
+        let copied = d.copy_key().expect("三击后 Ctrl+C 应复制整行");
+        assert_eq!(copied, "hello world foo");
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_and_ctrl_c_copies_it() {
+        let mut d = LogDriver::new("abc");
+        d.ctx.input.push_key(cpui::Key::SelectAll);
+        d.frame();
+        let copied = d.copy_key().expect("Ctrl+A 后 Ctrl+C 应写入剪贴板");
+        assert!(copied.contains("← smoke/log"));
+        assert!(copied.contains("abc"));
+        assert!(copied.contains("second"));
+        // 第一条消息末尾的物理行是分隔线，两条消息之间应换行
+        assert!(copied.contains("\n"));
     }
 }
