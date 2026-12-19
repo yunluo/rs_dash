@@ -90,6 +90,8 @@ pub struct TopicSearchView {
     pub selected: usize,
     /// 当前关键字（用于判断是否需要重新过滤）
     last_query: Option<String>,
+    /// 上次过滤结果的条目下标（query 不变时直接复用，打开期间每帧零重算）
+    matched_indices: Vec<usize>,
     /// 是否已经拍过快照（打开时拍一次）
     opened: bool,
 }
@@ -99,25 +101,15 @@ impl TopicSearchView {
         Self::default()
     }
 
-    fn matched(&mut self) -> Vec<TopicEntry> {
+    /// 当前匹配条目在 `entries` 里的下标（query 未变时复用缓存）。
+    fn matched_indices(&mut self) -> &[usize] {
         let query = self.query.trim().to_string();
         if self.last_query.as_deref() != Some(query.as_str()) {
             self.last_query = Some(query.clone());
             self.selected = 0;
-            filter_topics(&self.entries, &query)
-                .into_iter()
-                .filter_map(|i| self.entries.get(i).cloned())
-                .collect()
-        } else {
-            self.entries
-                .iter()
-                .filter(|e| {
-                    let q = query.to_lowercase();
-                    q.is_empty() || e.topic.to_lowercase().contains(&q)
-                })
-                .cloned()
-                .collect()
+            self.matched_indices = filter_topics(&self.entries, &query);
         }
+        &self.matched_indices
     }
 }
 
@@ -133,18 +125,19 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
         // 对话框关闭：下次打开时重新拍快照
         view.opened = false;
         view.last_query = None;
+        view.matched_indices.clear();
         return;
     }
     if !view.opened {
         // 打开时对发现树快照（原版行为：不持有发现树引用）
         view.entries = flatten_agent_map(state.discovery.tree());
         view.last_query = None;
+        view.matched_indices.clear();
         view.opened = true;
     }
 
-    let matched = view.matched();
-    let matched_count = matched.len();
     let total = view.entries.len();
+    let matched_count = view.matched_indices().len();
     let count_text = if total == 0 {
         "（暂无主题数据，请先连接并执行主题发现）".to_string()
     } else if matched_count > MAX_RESULTS {
@@ -169,13 +162,15 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
                     .placeholder("搜索 IP / 设备名 / 主题片段，空格分隔多个关键字")
                     .response();
                 // ↓/↑ 移动选中行（对齐原版搜索框方向键导航）
-                if ui.key_pressed_on(&input, cpui::Key::Down) && !matched.is_empty() {
-                    selected = (selected + 1).min(matched.len() - 1);
+                if ui.key_pressed_on(&input, cpui::Key::Down) && matched_count > 0 {
+                    selected = (selected + 1).min(matched_count - 1);
                 }
                 if ui.key_pressed_on(&input, cpui::Key::Up) {
                     selected = selected.saturating_sub(1);
                 }
-                // 结果列表
+                // 结果列表：从缓存的匹配下标记取（不每帧重新过滤/克隆）
+                let matched = &view.matched_indices;
+                let entries = &view.entries;
                 ui.container(cpui::Style::column().w_fill().h_fill().border(1.0, border))
                     .children(|ui| {
                         if matched.is_empty() {
@@ -188,7 +183,8 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
                             .row_height(26.0)
                             .h_fill()
                             .show(|ui, row| {
-                                let Some(e) = matched.get(row) else { return };
+                                let Some(&entry_ix) = matched.get(row) else { return };
+                                let Some(e) = entries.get(entry_ix) else { return };
                                 let is_sel = row == selected;
                                 let fg = t.foreground;
                                 let (_, resp) = ui
@@ -243,7 +239,12 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
         // 快捷键只负责打开对话框（对话框内回车由输入框处理）
     }
     if accept {
-        if let Some(topic) = select_topic(&matched, selected).map(str::to_string) {
+        let topic = view
+            .matched_indices
+            .get(selected)
+            .and_then(|&ix| select_topic(&view.entries, ix))
+            .map(str::to_string);
+        if let Some(topic) = topic {
             ui.copy_text(topic.clone());
             state.draft = Some(DraftFill {
                 topic: Some(topic),

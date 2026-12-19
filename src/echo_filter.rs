@@ -43,6 +43,11 @@ impl EchoFilter {
     }
 
     pub fn suppressed(&self, topic: &str, payload: &str) -> bool {
+        // 绝大多数消息到达时队列为空（只有刚发布过才非空），
+        // 空表直接返回可避免对最多 64KB 的 payload 做一次哈希。
+        if self.entries.is_empty() {
+            return false;
+        }
         let now = Instant::now();
         let want = hash_pair(topic, payload);
         self.entries

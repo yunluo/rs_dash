@@ -258,15 +258,17 @@ impl RootApp {
                 if effect.added {
                     log::info!("发现设备: {topic}");
                 }
-                if !effect.suppressed && !state.echo.suppressed(&topic, &payload) {
-                    state.push_entry(topic.clone(), payload.clone(), false);
-                }
-                // 截图回包捕获（独立机台 5 段主题 + 固定前缀）
-                if let Some(url) = crate::state::extract_screen_url(
+                // 截图回包捕获（独立机台 5 段主题 + 固定前缀）：须在移走 topic/payload 之前做
+                let screen_url = crate::state::extract_screen_url(
                     &topic,
                     &payload,
                     &state.settings.screen_base_url,
-                ) {
+                );
+                if !effect.suppressed && !state.echo.suppressed(&topic, &payload) {
+                    // topic/payload 已是 owned 值：检查完后直接移动进 entries，避免整份 payload 再拷一次
+                    state.push_entry(topic, payload, false);
+                }
+                if let Some(url) = screen_url {
                     state.screen_url = Some(url);
                 }
             }

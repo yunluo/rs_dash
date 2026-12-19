@@ -948,7 +948,13 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
     let Some(index) = view.param_index else {
         return;
     };
+    // 对话框已被关闭（取消/遮罩/Esc）：清掉 param_index，避免之后每帧继续克隆命令
+    if !ui.is_dialog_open("param") {
+        view.param_index = None;
+        return;
+    }
     let Some(cmd) = state.commands.get(index).cloned() else {
+        view.param_index = None;
         return;
     };
     let mut insert = false;
@@ -1027,6 +1033,7 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
             payload: filled,
         });
         ui.close_dialog("param");
+        view.param_index = None;
     }
 }
 

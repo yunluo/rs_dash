@@ -42,16 +42,14 @@ pub fn render(
     let accent = t.accent;
     let border = t.border;
 
-    // 可见命令行：(命令下标, 名称, 描述, 是否带参数)
-    let visible: Vec<(usize, String, String, bool)> = state
+    // 可见命令行：只记命令下标（名称/描述在可见行回调里现拆，
+    // 避免每帧克隆全部命令名与描述）
+    let visible: Vec<usize> = state
         .commands
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.favorite) // 常用命令不在此展示，转到状态栏「常用」菜单
-        .map(|(i, c)| {
-            let (name, desc) = split_command_name(&c.name);
-            (i, name.to_string(), desc.to_string(), !c.params.is_empty())
-        })
+        .map(|(i, _)| i)
         .collect();
 
     let selected = view.selected;
@@ -78,9 +76,14 @@ pub fn render(
                 .row_height(26.0)
                 .h_fill()
                 .show(|ui, row| {
-                    let Some(&(master_ix, ref name, ref desc, has_params)) = visible.get(row) else {
+                    let Some(&master_ix) = visible.get(row) else {
                         return;
                     };
+                    let Some(cmd) = state.commands.get(master_ix) else {
+                        return;
+                    };
+                    let (name, desc) = split_command_name(&cmd.name);
+                    let has_params = !cmd.params.is_empty();
                     let is_sel = selected == Some(master_ix);
                     let fg = if is_sel { sel_fg } else { t.foreground };
                     let desc_fg = if is_sel { sel_fg } else { muted };
@@ -104,12 +107,12 @@ pub fn render(
                                     .when(is_sel, |s| s.bg(accent)),
                             );
                             ui.row().w_fill().gap(6.0).items_center().children(|ui| {
-                                ui.text(name.clone())
+                                ui.text(name)
                                     .text_size(13.0)
                                     .text_color(fg)
                                     .truncate();
                                 if !desc.is_empty() {
-                                    ui.text(desc.clone())
+                                    ui.text(desc)
                                         .text_sm()
                                         .text_color(desc_fg)
                                         .truncate();

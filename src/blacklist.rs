@@ -21,21 +21,22 @@ pub fn matches(pattern: &str, topic: &str) -> bool {
             }
         }
     }
-    let pat: Vec<&str> = pattern.split('/').collect();
-    let top: Vec<&str> = topic.split('/').collect();
-    for (i, p) in pat.iter().enumerate() {
-        if *p == "#" {
+    // 逐段比较（不分配 Vec；每条消息都会按黑名单数量调用）
+    let mut pat = pattern.split('/');
+    let mut top = topic.split('/');
+    loop {
+        match (pat.next(), top.next()) {
             // # 只能作为最后一级；非末级的 # 视为非法模式，不匹配
-            return i == pat.len() - 1;
-        }
-        if i >= top.len() {
-            return false;
-        }
-        if *p != "+" && *p != top[i] {
-            return false;
+            (Some("#"), _) => return pat.next().is_none(),
+            (Some(p), Some(t)) => {
+                if p != "+" && p != t {
+                    return false;
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => return true,
         }
     }
-    pat.len() == top.len()
 }
 
 /// 主题是否命中任意黑名单条目。

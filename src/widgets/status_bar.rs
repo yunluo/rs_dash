@@ -32,9 +32,6 @@ pub fn height(window_width: f32) -> f32 {
     }
 }
 
-/// 主题发现弹层的树结构：（厂区，[(群组, [设备])]）。
-type DiscoveryGroup = (String, Vec<(String, Vec<AgentInfo>)>);
-
 /// 状态栏自身的 UI 状态（当前只有主题切换后的提示）。
 #[derive(Default)]
 pub struct StatusBarView;
@@ -109,12 +106,12 @@ pub fn render(
         state.stats_sent,
     );
     let discovery_count = state.discovery.total();
-    let fav_count = state.commands.iter().filter(|c| c.favorite).count();
     let screen_tooltip = state
         .screen_url
         .clone()
         .unwrap_or_else(|| "截图链接（发送 cmd:screen 后自动更新）".to_string());
     let software_total: usize = state.software_ids.values().map(|v| v.len()).sum();
+    let fav_count = state.commands.iter().filter(|c| c.favorite).count();
     // 窄窗口（最小 900）放不下「左侧全部信息 + 右侧统计」一行：
     // 已连接状态下客户端 ID 与统计数字一长就会把统计挤压换行、溢出窗口。
     // < 1100 改成两行（上行连接信息与菜单按钮，下行统计），宽窗口保持单行。
@@ -151,14 +148,15 @@ pub fn render(
         .icon_end(IconName::ChevronDown)
         .response();
         ui.tooltip(&software_btn, "点击查看软件 ID 列表");
-        let tree = state.software_ids.clone();
+        // 菜单内容只在打开时才构建（cpui 的 dropdown_menu children 打开前不执行），
+        // 避免每帧克隆整张软件 ID 表
         ui.dropdown_menu(&software_btn).children(|ui| {
-            if tree.is_empty() {
+            if state.software_ids.is_empty() {
                 ui.menu_item("（无数据）").disabled(true);
                 return;
             }
-            for (factory, ids) in tree {
-                ui.submenu(factory).children(|ui| {
+            for (factory, ids) in &state.software_ids {
+                ui.submenu(factory.clone()).children(|ui| {
                     for id in ids {
                         if ui.menu_item(id.clone()).clicked() {
                             ui.copy_text(id.clone());
@@ -179,24 +177,13 @@ pub fn render(
         .icon_end(IconName::ChevronDown)
         .response();
         ui.tooltip(&disc_btn, "点击查看发现的在线 Agent（可搜索 IP / 设备名）");
-        let disc_tree = {
-            let mut tree: Vec<DiscoveryGroup> = Vec::new();
-            for (factory, groups) in state.discovery.tree() {
-                tree.push((
-                    factory.clone(),
-                    groups
-                        .iter()
-                        .map(|(group, devices)| (group.clone(), devices.clone()))
-                        .collect(),
-                ));
-            }
-            tree
-        };
+        // 同上：发现树只在菜单打开时构建（设备多时每帧全量 clone 开销很大）
+        let disc_tree = state.discovery.tree();
         ui.dropdown_menu(&disc_btn).children(|ui| {
             // 首项「搜索主题…」：无数据时置灰（对齐 mqtt_dash 的 setEnabled(total > 0)）
             if ui
                 .menu_item("搜索主题…")
-                .disabled(disc_tree.is_empty())
+                .disabled(discovery_count == 0)
                 .clicked()
             {
                 ui.open_dialog("topic_search");
@@ -206,7 +193,7 @@ pub fn render(
                 ui.menu_item("（无数据）").disabled(true);
                 return;
             }
-            for (factory, groups) in &disc_tree {
+            for (factory, groups) in disc_tree {
                 let factory_label = factory.clone();
                 ui.submenu(factory_label).children(|ui| {
                     for (group, devices) in groups {
@@ -265,29 +252,27 @@ pub fn render(
             .icon_end(IconName::ChevronDown)
             .response();
         ui.tooltip(&fav_btn, "点击查看常用命令");
-        let favs: Vec<(usize, String, String)> = state
-            .commands
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.favorite)
-            .map(|(i, c)| (i, c.name.clone(), c.payload.clone()))
-            .collect();
-        ui.dropdown_menu(&fav_btn).children(|ui| {
-            if favs.is_empty() {
+        let picked_fav = ui.dropdown_menu(&fav_btn).children(|ui| {
+            if fav_count == 0 {
                 ui.menu_item("（无收藏）").disabled(true);
-                return;
+                return None;
             }
-            for (i, name, payload) in favs {
-                let mut item = ui.menu_item(name);
+            let mut picked = None;
+            for (i, c) in state.commands.iter().enumerate().filter(|(_, c)| c.favorite) {
+                let mut item = ui.menu_item(c.name.clone());
                 // tooltip 显示 payload 前 200 字符，空 payload 不显示（对齐 mqtt_dash）
-                if !payload.is_empty() {
-                    item = item.tooltip(payload_tooltip(&payload));
+                if !c.payload.is_empty() {
+                    item = item.tooltip(payload_tooltip(&c.payload));
                 }
                 if item.clicked() {
-                    crate::widgets::dialogs::activate_command(state, dialogs, i);
+                    picked = Some(i);
                 }
             }
+            picked
         });
+        if let Some(Some(i)) = picked_fav {
+            crate::widgets::dialogs::activate_command(state, dialogs, i);
+        }
 
         // 截图：tooltip=最近截图 URL，点击用系统默认程序打开（对齐 mqtt_dash btn_screen）
         let screen_btn = ui

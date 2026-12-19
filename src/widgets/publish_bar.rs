@@ -259,8 +259,9 @@ pub fn render(
         }
     }
 
-    let mut topic = view.topic.clone();
-    let mut payload = view.payload.clone();
+    // 用 take 把草稿挪进局部变量（渲染完再写回），避免每帧克隆整份 payload
+    let mut topic = std::mem::take(&mut view.topic);
+    let mut payload = std::mem::take(&mut view.payload);
     let connected = state.conn == ConnState::Connected;
     // 行1 的「主题」标签与行2 的 ↑/↓ 按钮列占同一左列：
     // 标签宽 label_w + 间距 8，按钮列宽 (label_w + 4) + 间距 4 = 同样起点，
@@ -301,9 +302,8 @@ pub fn render(
                             .placeholder("输入或选择主题")
                             .response()
                     });
-                    if topic_input.changed() {
-                        view.topic = topic.clone();
-                    }
+                    // 输入框直接改局部 topic，渲染结束统一写回 view（见函数末尾）
+                    let _ = topic_input.changed();
                     // 主题历史下拉（输入即过滤，最多 20 条）
                     // cpui 的输入框没有 suffix 按钮位，这里用独立的小箭头按钮（cpui 自身的惯例）
                     let hist_btn = ui
@@ -314,22 +314,22 @@ pub fn render(
                         .icon_only()
                         .tooltip("主题历史")
                         .response();
-                    let q = topic.to_lowercase();
-                    let history: Vec<String> = state
-                        .topic_history
-                        .iter()
-                        .filter(|t| q.is_empty() || t.to_lowercase().contains(&q))
-                        .take(20)
-                        .cloned()
-                        .collect();
+                    // 历史过滤只在下拉打开时才做（cpui 的 dropdown_menu children 打开前不执行）
                     ui.dropdown_menu(&hist_btn).children(|ui| {
+                        let q = topic.to_lowercase();
+                        let history: Vec<String> = state
+                            .topic_history
+                            .iter()
+                            .filter(|t| q.is_empty() || t.to_lowercase().contains(&q))
+                            .take(20)
+                            .cloned()
+                            .collect();
                         if history.is_empty() {
                             ui.menu_item("（无历史）").disabled(true);
                             return;
                         }
                         for item in history {
                             if ui.menu_item(item.clone()).clicked() {
-                                view.topic = item.clone();
                                 topic = item;
                             }
                         }
@@ -354,7 +354,6 @@ pub fn render(
                     // 尺寸与「发布」一致（原版两个按钮都是默认尺寸）
                     if ui.button("清空").clicked() {
                         payload.clear();
-                        view.payload.clear();
                         view.hist_idx = None;
                         view.hist_draft = None;
                     }
@@ -373,7 +372,6 @@ pub fn render(
                         .clicked()
                     {
                         view.hist_prev(state, &mut payload);
-                        view.payload = payload.clone();
                     }
                     if ui
                         .button("下一条历史")
@@ -385,7 +383,6 @@ pub fn render(
                         .clicked()
                     {
                         view.hist_next(state, &mut payload);
-                        view.payload = payload.clone();
                     }
                 });
                 // 载荷文本域：行数随发布栏高度伸缩（至少 4 行）
@@ -421,14 +418,11 @@ pub fn render(
                     payload_input.response()
                 });
                 let payload_has_focus = payload_response.focused();
-                if payload_response.changed() {
-                    view.payload = payload.clone();
-                }
+                let _ = payload_response.changed();
                 view.payload_focused = payload_has_focus;
                 if payload_has_focus && fallback_enter {
                     payload =
                         strip_inserted_enters(&payload_before, &payload, plain_enters);
-                    view.payload = payload.clone();
                 }
                 if payload_has_focus && (swallow_enter || fallback_enter) {
                     if let Some(notice) = do_publish(state, mqtt, &topic, &payload) {
@@ -439,6 +433,9 @@ pub fn render(
                 }
             });
         });
+    // 写回草稿（与 take 配对）
+    view.topic = topic;
+    view.payload = payload;
 }
 
 #[cfg(test)]

@@ -43,19 +43,29 @@ pub fn factory_of(first_segment: &str) -> Option<&'static str> {
 }
 
 /// 解析 hello 响应：`{f}/py_agent/result`，payload JSON 含 filename=cmd:hello + client_id（"群组/设备"）。
+/// hello 响应只需要 filename 与 client_id 两个字段（其余字段跳过不分配）。
+#[derive(serde::Deserialize)]
+struct HelloPayload<'a> {
+    #[serde(borrow)]
+    filename: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    client_id: Option<std::borrow::Cow<'a, str>>,
+}
+
 pub fn parse_result(topic: &str, payload: &str) -> Option<AgentInfo> {
-    let seg: Vec<&str> = topic.strip_suffix("/result")?.split('/').collect();
-    if seg.len() != 2 || seg[1] != "py_agent" {
+    let rest = topic.strip_suffix("/result")?;
+    let mut seg = rest.split('/');
+    let factory_seg = seg.next()?;
+    if seg.next()? != "py_agent" || seg.next().is_some() {
         return None;
     }
-    let json: serde_json::Value = serde_json::from_str(payload).ok()?;
-    let filename = json.get("filename")?.as_str()?;
-    if filename != HELLO {
+    let json: HelloPayload = serde_json::from_str(payload).ok()?;
+    if json.filename.as_deref() != Some(HELLO) {
         return None;
     }
-    let client_id = json.get("client_id")?.as_str()?;
+    let client_id = json.client_id.as_deref()?;
     let (group, device) = client_id.split_once('/')?;
-    let factory = factory_of(seg[0])?.to_string();
+    let factory = factory_of(factory_seg)?.to_string();
     Some(AgentInfo {
         topic: format!("{factory}/py_agent/{group}/{device}"),
         factory,
@@ -69,15 +79,21 @@ pub fn parse_live(topic: &str) -> Option<AgentInfo> {
     if topic.ends_with("/result") {
         return None;
     }
-    let seg: Vec<&str> = topic.split('/').collect();
-    if seg.len() != 4 || seg[1] != "py_agent" {
+    let mut seg = topic.split('/');
+    let factory = seg.next()?;
+    if seg.next()? != "py_agent" {
         return None;
     }
-    factory_of(seg[0])?;
+    let group = seg.next()?;
+    let device = seg.next()?;
+    if seg.next().is_some() {
+        return None;
+    }
+    factory_of(factory)?;
     Some(AgentInfo {
-        factory: seg[0].to_string(),
-        group: seg[2].to_string(),
-        device: seg[3].to_string(),
+        factory: factory.to_string(),
+        group: group.to_string(),
+        device: device.to_string(),
         topic: topic.to_string(),
     })
 }
