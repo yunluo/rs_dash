@@ -25,18 +25,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # 仓库里的 .cargo/config.toml 走 rsproxy.cn 镜像（国内加速）；
-      # GitHub 托管机直连 crates.io 更稳。只替换下载源，
-      # 保留 target = x86_64-pc-windows-msvc 与 +crt-static 构建设置。
-      - name: Use crates.io instead of rsproxy
-        shell: pwsh
-        run: |
-          $config = @'
-          [build]
-          target = "x86_64-pc-windows-msvc"
-          rustflags = ["-C", "target-feature=+crt-static"]
-          '@
-          Set-Content -Path .cargo/config.toml -Value $config -Encoding utf8NoBOM
       - name: Run tests
         run: cargo test --locked
 
@@ -49,27 +37,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Use crates.io instead of rsproxy
-        shell: pwsh
-        run: |
-          $config = @'
-          [build]
-          target = "x86_64-pc-windows-msvc"
-          rustflags = ["-C", "target-feature=+crt-static"]
-          '@
-          Set-Content -Path .cargo/config.toml -Value $config -Encoding utf8NoBOM
       - name: Build release
         run: cargo build --release --locked
-      - name: Stage rs_dash.exe
+      - name: Stage and zip rs_dash.exe
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/rs_dash.exe dist/rs_dash.exe -Force
-      - name: Upload rs_dash.exe artifact
+          # The archive holds one top-level folder named after the release
+          # and architecture, so the extracted files identify themselves.
+          $stage = "dist/rs_dash-${{ github.ref_name }}-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/rs_dash.exe "$stage/rs_dash.exe" -Force
+          Compress-Archive -Path $stage -DestinationPath "dist/rs_dash-${{ github.ref_name }}-windows-x64.zip" -Force
+      - name: Upload rs_dash zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: rs_dash-windows-x64
-          path: dist/rs_dash.exe
+          path: dist/rs_dash-*.zip
           if-no-files-found: error
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -78,6 +61,6 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: rs_dash ${{ github.ref_name }}
           target_commitish: ${{ github.sha }}
-          files: dist/rs_dash.exe
+          files: dist/rs_dash-*.zip
           generate_release_notes: true
           make_latest: true
