@@ -404,8 +404,8 @@ fn save_settings(view: &mut DialogsView, state: &mut AppState) -> bool {
         _ => return false, // 端口须为 1–65535
     };
     let keepalive = match view.set_keepalive.trim().parse::<u64>() {
-        Ok(k) if k >= 10 => k,
-        _ => return false, // 心跳至少 10 秒
+        Ok(k) if (10..=65535).contains(&k) => k,
+        _ => return false, // 心跳 10–65535 秒（rumqttc 写包时按 u16 截断，超过会回绕）
     };
     // 软件 ID 清单走 FTP：FTP 地址必填
     if view.set_ftp_host.trim().is_empty() {
@@ -468,16 +468,23 @@ fn render_connect(
             _ => return,
         };
         let keepalive = match view.conn_keepalive.trim().parse::<u64>() {
-            Ok(k) if k >= 10 => k,
-            _ => return,
+            Ok(k) if (10..=65535).contains(&k) => k,
+            _ => return, // 心跳 10–65535 秒（rumqttc 写包时按 u16 截断，超过会回绕）
+        };
+        let username = view.conn_username.trim().to_string();
+        // 用户名为空表示匿名连接：与原版 mqtt_dash 一致，不发送空凭据
+        let (username, password) = if username.is_empty() {
+            (None, None)
+        } else {
+            (Some(username), Some(view.conn_password.clone()))
         };
         let params = ConnParams {
             host,
             port,
             keepalive,
             client_id: view.conn_client_id.trim().to_string(),
-            username: Some(view.conn_username.trim().to_string()),
-            password: Some(view.conn_password.clone()),
+            username,
+            password,
         };
         state.last_conn = Some(params.clone());
         mqtt.connect(params);

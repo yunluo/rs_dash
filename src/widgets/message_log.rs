@@ -407,9 +407,12 @@ struct CacheKey {
 
 impl CacheKey {
     fn from_view(view: &MessageLogView, wrap_width: f32) -> Self {
+        // 输入框保留用户原样输入（含尾部空格，打字时不会被回写 trim 掉）；
+        // 实际生效的查询词去掉首尾空白。
+        let query = view.query.trim();
         Self {
-            query: view.query.clone(),
-            query_lower: view.query.to_lowercase(),
+            query: query.to_string(),
+            query_lower: query.to_lowercase(),
             dir: view.dir,
             filter_mode: view.filter_mode,
             font_size: view.font_size,
@@ -425,7 +428,7 @@ impl CacheKey {
             && self.font_size == view.font_size
             && self.json_fmt == view.json_fmt
             && self.wrap_width == wrap_width
-            && self.query == view.query
+            && self.query == view.query.trim()
     }
 }
 
@@ -545,10 +548,20 @@ fn find_ranges_with(
             .map(|(i, m)| (i, i + m.len()))
             .collect();
     }
-    lower
-        .match_indices(q_lower)
-        .map(|(i, m)| (i, i + m.len()))
-        .collect()
+    // 总字节数相等不代表逐字符一一对应：个别字符小写后变长/变短恰好抵消
+    // （如 'İ' 2→3 字节 + 'Å' 3→2 字节），lower 的匹配偏移可能落在原文字符中间。
+    // 逐个校验命中边界，不满足就退化为大小写敏感查找，避免后续切片 panic。
+    let mut out = Vec::new();
+    for (i, m) in lower.match_indices(q_lower) {
+        if !text.is_char_boundary(i) || !text.is_char_boundary(i + m.len()) {
+            return text
+                .match_indices(q)
+                .map(|(i, m)| (i, i + m.len()))
+                .collect();
+        }
+        out.push((i, i + m.len()));
+    }
+    out
 }
 
 /// 便捷包装：测试用，内部现算小写查询词。
@@ -1294,7 +1307,9 @@ fn toolbar_search_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
             .response()
     });
     if input.changed() {
-        view.query = query.trim().to_string();
+        // 原样保留输入（含尾部空格；trim 在匹配侧做）：
+        // 每帧回写 trim 后的值会把刚敲的空格吞掉，导致无法键入带空格的查询词。
+        view.query = query;
         view.nav_index = 0;
     }
     // Ctrl+F：显式把焦点给搜索框（autofocus 只在控件首次出现时生效，
@@ -1874,6 +1889,40 @@ mod tests {
         let r = find_ranges(text, "成功");
         assert_eq!(r.len(), 1);
         assert_eq!(&text[r[0].0..r[0].1], "成功");
+    }
+
+    /// 大小写折叠后总字节数恰好抵消（'İ' 2→3 字节 + 'Å' 3→2 字节）时，lower 的
+    /// 命中偏移会落在原文字符中间（切片会 panic）：应退化为大小写敏感查找。
+    #[test]
+    fn find_ranges_offset_shift_does_not_panic() {
+        let text = "\u{0130}\u{212b}x"; // "İÅx"
+        let q = "\u{e5}"; // "å"
+        assert_eq!(text.len(), text.to_lowercase().len());
+        assert!(find_ranges_with(text, q, &q.to_lowercase(), None).is_empty());
+        // 退化后仍能按原文大小写敏感命中真实存在的词
+        let hit = find_ranges_with(
+            text,
+            "\u{212b}",
+            &"\u{212b}".to_lowercase(),
+            None,
+        );
+        assert_eq!(hit, vec![(2, 5)]);
+    }
+
+    /// 输入框保留原样输入（可键入空格）；比较/过滤只认 trim 后的查询词。
+    #[test]
+    fn cache_key_trims_query_but_view_keeps_typed_spaces() {
+        let mut view = MessageLogView::new();
+        view.query = "  hello world  ".to_string();
+        let key = CacheKey::from_view(&view, 600.0);
+        assert_eq!(key.query, "hello world");
+        assert_eq!(key.query_lower, "hello world");
+        assert!(key.matches_view(&view, 600.0));
+        // 尾部空格变化不触发重建（输入中不抖动）
+        view.query = "hello world ".to_string();
+        assert!(key.matches_view(&view, 600.0));
+        view.query = "hello worl".to_string();
+        assert!(!key.matches_view(&view, 600.0));
     }
 
     #[test]

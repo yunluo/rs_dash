@@ -24,6 +24,11 @@ cpui::actions! {
     }
 }
 
+/// 桥线程 → UI 的批次队列容量（有界；满时桥线程阻塞形成背压）
+const BRIDGE_BATCHES: usize = 4;
+/// 单次 update 最多消化的批次数（每批 ≤256 条）：洪峰时分帧消化，避免界面卡死
+const MAX_BATCHES_PER_UPDATE: usize = 8;
+
 pub struct RootApp {
     pub state: AppState,
     pub mqtt: MqttHandle,
@@ -41,6 +46,8 @@ pub struct RootApp {
     events: Option<async_channel::Receiver<MqttEvent>>,
     /// 事件桥线程 → UI 的批次通道
     batches: Option<Receiver<Vec<MqttEvent>>>,
+    /// 后台事件到达时的唤醒器（积压时预约下一帧继续消化）
+    waker: Option<cpui::Waker>,
     bridge_started: bool,
     fullscreen: bool,
     /// 菜单「全屏显示/退出全屏」的切换请求，下一帧帧首应用
@@ -81,6 +88,7 @@ impl RootApp {
             publish_height: 0.0,
             events: Some(events),
             batches: None,
+            waker: None,
             bridge_started: false,
             fullscreen: false,
             pending_fullscreen: None,
@@ -191,6 +199,16 @@ impl RootApp {
                 ));
                 self.dialogs.pending_open = Some("publish_failed");
             }
+            N::TooLarge => {
+                self.dialogs.publish_notice = Some((
+                    "发布失败".to_string(),
+                    format!(
+                        "消息过大：主题与内容总大小超过 {} KB 上限，请缩小后再发布",
+                        crate::mqtt_worker::MAX_PACKET_BYTES / 1024
+                    ),
+                ));
+                self.dialogs.pending_open = Some("publish_failed");
+            }
             N::BlockedDelete(target) => {
                 self.dialogs.blocked_delete = Some(target);
                 self.dialogs.pending_open = Some("blocked_delete");
@@ -207,9 +225,14 @@ impl RootApp {
             return;
         };
         self.bridge_started = true;
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<MqttEvent>>();
+        // 桥队列必须**有界**：队列满时桥线程阻塞在 send，async 有界通道（1024）
+        // 才会真正积压并把背压经 ev_tx.send().await 传回 MQTT 线程；否则桥线程
+        // 立刻把有界通道搬空进无界队列，洪峰下内存无上限增长（原实现）。
+        // 每批最多 256 条，BRIDGE_BATCHES 批 ≈ 最多 1024 条排队事件。
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<MqttEvent>>(BRIDGE_BATCHES);
         self.batches = Some(rx);
         let waker = app.waker();
+        self.waker = Some(waker.clone());
         std::thread::spawn(move || {
             while let Ok(first) = async_rx.recv_blocking() {
                 // 批量取走（一次最多 256 条，与原版批处理一致）
@@ -232,12 +255,22 @@ impl RootApp {
     fn drain_events(&mut self) {
         // 先把接收端取出来（避免与 self 的可变借用冲突），排空后再放回去。
         let Some(rx) = self.batches.take() else { return };
-        while let Ok(batch) = rx.try_recv() {
+        let mut batches = 0usize;
+        while batches < MAX_BATCHES_PER_UPDATE {
+            let Ok(batch) = rx.try_recv() else { break };
             for ev in batch {
                 self.apply_event(ev);
             }
+            batches += 1;
         }
         self.batches = Some(rx);
+        // 本帧额度用满：可能还有积压，预约下一次 update 继续消化，
+        // 避免洪峰下单帧长时间卡在事件应用里（界面「假死」）。
+        if batches == MAX_BATCHES_PER_UPDATE {
+            if let Some(waker) = &self.waker {
+                waker.wake();
+            }
+        }
     }
 
     fn apply_event(&mut self, ev: MqttEvent) {

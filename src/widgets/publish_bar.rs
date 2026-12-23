@@ -28,6 +28,8 @@ pub enum PublishNotice {
     EmptyPayload,
     /// 未连接 Broker
     NotConnected,
+    /// 主题 + 内容超过单包上限（rumqttc 超限会判错并断线重连，提前拦截）
+    TooLarge,
     /// delete_file 目标在禁止清单内
     BlockedDelete(String),
 }
@@ -39,6 +41,10 @@ pub fn validate_publish_input(topic: &str, payload: &str) -> Option<PublishNotic
     }
     if payload.trim().is_empty() {
         return Some(PublishNotice::EmptyPayload);
+    }
+    // +64 预留长度前缀/固定头等开销：超过 worker 的包上限会触发 eventloop 报错断线
+    if topic.len() + payload.len() + 64 > crate::mqtt_worker::MAX_PACKET_BYTES {
+        return Some(PublishNotice::TooLarge);
     }
     None
 }
@@ -469,6 +475,19 @@ mod tests {
             Some(PublishNotice::EmptyPayload)
         );
         assert_eq!(validate_publish_input("t", "p"), None);
+    }
+
+    #[test]
+    fn publish_validation_rejects_packet_over_limit() {
+        // 单包超过 worker 的包大小上限：提前拦截，避免发出去后把连接打断
+        let big = "a".repeat(crate::mqtt_worker::MAX_PACKET_BYTES);
+        assert_eq!(
+            validate_publish_input("t", &big),
+            Some(PublishNotice::TooLarge)
+        );
+        // 上限以内正常放行
+        let ok = "a".repeat(crate::mqtt_worker::MAX_PACKET_BYTES - 128);
+        assert_eq!(validate_publish_input("t", &ok), None);
     }
 
     #[test]

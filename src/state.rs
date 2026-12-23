@@ -25,7 +25,12 @@ pub fn truncate_payload(payload: String) -> String {
         return payload;
     }
     if let Some(idx) = payload.rfind(TRUNCATED_PREFIX) {
-        if payload.ends_with(']') && payload.len() - idx <= 80 {
+        // 已截断输出的总长不会超过上限 + 尾注（≤51 字节）；超长输入即使
+        // 末尾恰好带同样的标记也不认（否则可构造绕过 64KB 截断）。
+        if payload.ends_with(']')
+            && payload.len() - idx <= 80
+            && payload.len() <= MAX_PAYLOAD_BYTES + 80
+        {
             return payload;
         }
     }
@@ -399,6 +404,16 @@ mod tests {
         assert!(first.contains("已截断，原始"));
         let second = truncate_payload(first.clone());
         assert_eq!(second, first, "worker 与 UI 双重截断不应重复加尾注");
+    }
+
+    #[test]
+    fn truncate_payload_rejects_spoofed_marker_in_oversized_input() {
+        // 超过上限且末尾恰好带“已截断”标记：不能被当成已截断而放行原样返回
+        let mut spoof = "a".repeat(MAX_PAYLOAD_BYTES + 1024);
+        spoof.push_str("\n…[已截断，原始 5 字节]");
+        let out = truncate_payload(spoof);
+        assert!(out.len() <= MAX_PAYLOAD_BYTES + 80, "len={}", out.len());
+        assert!(out.contains("已截断，原始"), "应重新截断并带尾注");
     }
 
     #[test]

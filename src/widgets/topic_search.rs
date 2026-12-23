@@ -161,6 +161,10 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
                     .icon(cpui::IconName::Search)
                     .placeholder("搜索 IP / 设备名 / 主题片段，空格分隔多个关键字")
                     .response();
+                // 回车 = 采纳当前选中项（对齐原版 returnPressed；无匹配保持打开）
+                if input.submitted() && matched_count > 0 {
+                    accept = true;
+                }
                 // ↓/↑ 移动选中行（对齐原版搜索框方向键导航）
                 if ui.key_pressed_on(&input, cpui::Key::Down) && matched_count > 0 {
                     selected = (selected + 1).min(matched_count - 1);

@@ -8,6 +8,28 @@ use std::time::Duration;
 
 const POLL_ERROR_RETRY: Duration = Duration::from_secs(2);
 const CLIENT_CAP: usize = 256;
+/// 单包（收/发）字节上限：rumqttc 默认仅 10KB，超过会判错并断开连接重连
+/// （收到大消息或发布大 payload 都会掉线）。与 UI 侧 64KB payload 上限对齐留足余量。
+pub const MAX_PACKET_BYTES: usize = 1024 * 1024;
+/// 心跳秒数上限：rumqttc 写 CONNECT 包时把 keep_alive 按 u16 截断（as u16），
+/// 超过 65535 会回绕（如 65536→0 等于关闭心跳），这里钳制到合法范围。
+const MAX_KEEPALIVE_SECS: u64 = u16::MAX as u64;
+
+fn keepalive_secs(v: u64) -> u64 {
+    v.clamp(10, MAX_KEEPALIVE_SECS)
+}
+
+/// 由连接参数构造 rumqttc 选项（并发包上限/心跳钳制集中在这里，便于测试锁定）。
+fn build_options(p: &ConnParams) -> MqttOptions {
+    let mut opts = MqttOptions::new(p.client_id.clone(), p.host.clone(), p.port);
+    opts.set_keep_alive(Duration::from_secs(keepalive_secs(p.keepalive)));
+    if let (Some(u), Some(pw)) = (&p.username, &p.password) {
+        opts.set_credentials(u.clone(), pw.clone());
+    }
+    opts.set_clean_session(true);
+    opts.set_max_packet_size(MAX_PACKET_BYTES, MAX_PACKET_BYTES);
+    opts
+}
 
 /// 请求处理任务与 eventloop 任务共享的连接状态。
 ///
@@ -26,6 +48,23 @@ impl Shared {
     fn reset_connection(&mut self) {
         self.connected = false;
         self.failure_reported = false;
+    }
+}
+
+/// 补订发现主题（`#` 全订期间跳过、退订 `#` 后恢复）；已在手动订阅表里的跳过。
+/// 一律用 try_*（同步非阻塞），避免与 eventloop 互锁。
+fn subscribe_discovery(client: &AsyncClient, shared: &Arc<Mutex<Shared>>) {
+    for (t, q) in discovery::discovery_subscriptions() {
+        let already = shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subs
+            .contains_key(&t);
+        if !already {
+            if let Err(e) = client.try_subscribe(&t, to_qos(q)) {
+                log::warn!("发现订阅失败 {t}: {e}");
+            }
+        }
     }
 }
 
@@ -73,12 +112,7 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     if let Some(h) = poll_task.take() {
                         h.abort();
                     }
-                    let mut opts = MqttOptions::new(p.client_id.clone(), p.host.clone(), p.port);
-                    opts.set_keep_alive(Duration::from_secs(p.keepalive.max(10)));
-                    if let (Some(u), Some(pw)) = (&p.username, &p.password) {
-                        opts.set_credentials(u.clone(), pw.clone());
-                    }
-                    opts.set_clean_session(true);
+                    let opts = build_options(&p);
                     let (c, el) = AsyncClient::new(opts, CLIENT_CAP);
                     shared.lock().unwrap_or_else(|e| e.into_inner()).reset_connection();
                     client = Some(c.clone());
@@ -128,11 +162,20 @@ fn run(ev_tx: async_channel::Sender<MqttEvent>, requests: async_channel::Receive
                     }
                 }
                 MqttRequest::Unsubscribe { topic } => {
-                    shared.lock().unwrap_or_else(|e| e.into_inner()).subs.remove(&topic);
-                    if shared.lock().unwrap_or_else(|e| e.into_inner()).connected {
+                    let was_hash = topic == "#";
+                    let connected = {
+                        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.subs.remove(&topic);
+                        sh.connected
+                    };
+                    if connected {
                         if let Some(c) = &client {
                             if let Err(e) = c.try_unsubscribe(&topic) {
                                 log::warn!("退订失败 {topic}: {e}");
+                            }
+                            if was_hash {
+                                // 退订 # 后恢复发现主题订阅（连接时因 # 全订跳过了它们）
+                                subscribe_discovery(c, &shared);
                             }
                         }
                     }
@@ -189,14 +232,7 @@ async fn poll_loop(
                 }
                 // `#` 全订时跳过发现主题，避免重复投递
                 if !has_hash {
-                    for (t, q) in discovery::discovery_subscriptions() {
-                        let already = shared.lock().unwrap_or_else(|e| e.into_inner()).subs.contains_key(&t);
-                        if !already {
-                            if let Err(e) = client.try_subscribe(&t, to_qos(q)) {
-                                log::warn!("发现订阅失败 {t}: {e}");
-                            }
-                        }
-                    }
+                    subscribe_discovery(&client, &shared);
                 }
                 // 主题发现探测
                 for (t, pl) in discovery::probe_messages() {
@@ -294,5 +330,33 @@ mod tests {
         start(req_rx, ev_tx);
         assert!(matches!(ev_rx.recv_blocking(), Ok(MqttEvent::Disconnected)));
         assert!(ev_rx.recv_blocking().is_err()); // 全部发送端已 drop
+    }
+
+    #[test]
+    fn keepalive_is_clamped_to_rumqttc_u16_range() {
+        assert_eq!(keepalive_secs(0), 10);
+        assert_eq!(keepalive_secs(9), 10);
+        assert_eq!(keepalive_secs(60), 60);
+        assert_eq!(keepalive_secs(65535), 65535);
+        assert_eq!(keepalive_secs(65536), 65535);
+        assert_eq!(keepalive_secs(70000), 65535);
+    }
+
+    /// rumqttc 默认包上限只有 10KB（超过会判错并断开连接重连）：构造选项时必须显式放大，
+    /// 且要给 64KB payload 上限留足 topic/头部余量。
+    #[test]
+    fn options_raise_packet_limit_and_clamp_keepalive() {
+        let p = ConnParams {
+            host: "127.0.0.1".into(),
+            port: 1883,
+            keepalive: 65536,
+            client_id: "c".into(),
+            username: None,
+            password: None,
+        };
+        let opts = build_options(&p);
+        assert_eq!(opts.max_packet_size(), MAX_PACKET_BYTES);
+        assert_eq!(opts.keep_alive(), Duration::from_secs(65535));
+        assert!(opts.max_packet_size() >= crate::state::MAX_PAYLOAD_BYTES + 64 * 1024);
     }
 }
