@@ -1,28 +1,49 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// 主题历史：去重置顶，上限 20
-pub fn add_topic(history: Vec<String>, topic: &str) -> Vec<String> {
-    let mut h: Vec<String> = history.into_iter().filter(|t| t != topic).collect();
-    h.insert(0, topic.to_string());
-    h.truncate(20);
-    h
-}
-
-pub fn load_topic_history(path: &Path) -> Vec<String> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
-}
-
-pub fn save_topic_history(path: &Path, history: &[String]) -> anyhow::Result<()> {
+/// JSON 原子写（tmp + rename）：写盘中途被杀/掉电不会留下半截文件。
+/// 全部配置保存入口（主题历史/订阅配置/设置/窗口状态/主题名/命令表）统一走这里，
+/// 避免「部分保存是原子写、部分是直接 fs::write」的不一致。
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match serde_json::to_string_pretty(history).map_err(|e| anyhow::anyhow!(e)).and_then(|json| {
-        std::fs::write(path, json).map_err(|e| anyhow::anyhow!(e))
-    }) {
+    let json = serde_json::to_string_pretty(value)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// JSON 读取：缺失/空文件回落默认值；损坏时打 warn 后回落默认值。
+pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path, what: &str) -> T {
+    match std::fs::read(path) {
+        Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            log::warn!("{what} 解析失败，使用默认值: {e}");
+            T::default()
+        }),
+        _ => T::default(),
+    }
+}
+
+/// 主题历史：去重置顶，上限 20
+pub fn add_topic(mut history: Vec<String>, topic: &str) -> Vec<String> {
+    // 原地去重置顶（历史表由本函数维护，不会出现重复条目）
+    if let Some(pos) = history.iter().position(|t| t == topic) {
+        history.remove(pos);
+    }
+    history.insert(0, topic.to_string());
+    history.truncate(20);
+    history
+}
+
+pub fn load_topic_history(path: &Path) -> Vec<String> {
+    read_json_or_default(path, "topic_history.json")
+}
+
+pub fn save_topic_history(path: &Path, history: &[String]) -> anyhow::Result<()> {
+    match write_json_atomic(path, history) {
         Ok(()) => Ok(()),
         Err(e) => {
             log::warn!("保存 topic_history.json 失败: {e}");
@@ -52,19 +73,11 @@ impl Default for SubscribeConfig {
 
 impl SubscribeConfig {
     pub fn load(path: &Path) -> Self {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
+        read_json_or_default(path, "subscribe_config.json")
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match serde_json::to_string_pretty(self).map_err(|e| anyhow::anyhow!(e)).and_then(|json| {
-            std::fs::write(path, json).map_err(|e| anyhow::anyhow!(e))
-        }) {
+        match write_json_atomic(path, self) {
             Ok(()) => Ok(()),
             Err(e) => {
                 log::warn!("保存 subscribe_config.json 失败: {e}");
@@ -114,26 +127,13 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        match std::fs::read(path) {
-            Ok(bytes) if !bytes.is_empty() => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                // 损坏的设置文件静默回落默认值会让「连不上 broker」难以排查
-                log::warn!("settings.json 解析失败，使用默认设置: {e}");
-                Self::default()
-            }),
-            _ => Self::default(),
-        }
+        // 损坏的设置文件静默回落默认值会让「连不上 broker」难以排查，
+        // read_json_or_default 会打 warn
+        read_json_or_default(path, "settings.json")
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        // temp + rename 原子写：写盘中途被杀/掉电不会留下半截 JSON
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write_json_atomic(path, self)
     }
 }
 
@@ -208,15 +208,7 @@ impl UiState {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        // temp + rename 原子写（与 settings.json 同策略）
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        write_json_atomic(path, self)
     }
 }
 
@@ -237,12 +229,7 @@ pub fn load_theme_name(path: &Path) -> Option<String> {
 
 /// 主题选择持久化：写 db/theme.json
 pub fn save_theme_name(path: &Path, name: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string(name)?;
-    std::fs::write(path, json)?;
-    Ok(())
+    write_json_atomic(path, name)
 }
 
 #[cfg(test)]

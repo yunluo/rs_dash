@@ -144,12 +144,9 @@ pub fn do_publish(
         state.push_payload_history(payload.to_string());
     }
     state.topic_history = crate::store::add_topic(std::mem::take(&mut state.topic_history), &topic);
-    if let Err(e) = crate::store::save_topic_history(
-        std::path::Path::new("db/topic_history.json"),
-        &state.topic_history,
-    ) {
-        log::warn!("保存主题历史失败: {e}");
-    }
+    // 只置脏标记：落盘由 UI 帧按 1s 节流统一写（app.rs），退出前 flush——
+    // 原来每次发布都在 UI 线程同步写一次 topic_history.json
+    state.topic_history_dirty = true;
     // 自动订阅 {topic}/result（LRU 上限 50，超出退订最旧，防长期挂机累积）
     if state.subscribe_result {
         let (subscribe, unsubscribe) = state.auto_subscribe_result(&topic);
@@ -163,14 +160,15 @@ pub fn do_publish(
     None
 }
 
-/// 载荷文本域的排版参数（与 cpui `text_input` 的 small 多行输入公式一致）：
+/// 载荷文本域的排版参数（与 cpui `text_input` 默认字号的多行输入公式一致；
+/// 输入框不再用 `.small()`——主题框/消息框字体太小）：
 /// 返回 (单行文字高, 上下内边距, 行距)。
 fn payload_metrics(ui: &mut Ui<'_>) -> (f32, f32, f32) {
     let t = ui.theme();
-    let m = ui.font_system().metrics(Font::ui(t.font_size_sm));
+    let m = ui.font_system().metrics(Font::ui(t.font_size));
     let line = (m.ascent + m.descent).ceil();
-    let pad_y = ((t.control_height_sm - line) / 2.0).max(2.0);
-    let advance = (t.font_size_sm * 1.5).max(line).round();
+    let pad_y = ((t.control_height - line) / 2.0).max(2.0);
+    let advance = (t.font_size * 1.5).max(line).round();
     (line, pad_y, advance)
 }
 
@@ -303,7 +301,6 @@ pub fn render(
                     let topic_theme = crate::theme::input_theme(ui.theme());
                     let topic_input = ui.with_theme(topic_theme, |ui| {
                         ui.text_input(&mut topic)
-                            .small()
                             .w_fill()
                             .placeholder("输入或选择主题")
                             .response()
@@ -414,7 +411,6 @@ pub fn render(
                 let payload_response = ui.with_theme(payload_theme, |ui| {
                     let mut payload_input = ui
                         .text_input(&mut payload)
-                        .small()
                         .multiline(rows)
                         .w_fill()
                         .placeholder("消息内容（回车发布，Ctrl+Enter 换行）");

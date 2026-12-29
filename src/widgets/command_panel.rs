@@ -162,9 +162,3 @@ pub fn render(
                 });
         });
 }
-
-/// 面板样式：固定宽度 + 右边框（照搬原版 280px 侧栏）。
-#[allow(dead_code)]
-pub fn panel_style(t: &cpui::Theme) -> Style {
-    Style::column().w(280.0).h_fill().bg(t.surface).border(1.0, t.border)
-}

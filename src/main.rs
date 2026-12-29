@@ -27,7 +27,7 @@ mod win32;
 use app::{Action, RootApp};
 use bridge::{MqttEvent, MqttHandle};
 use cpui::{Keymap, Options};
-use state::{AppState, ConnState};
+use state::AppState;
 use std::io::Write as _;
 
 /// 启动阶段的致命失败：弹框告知用户 + 尽力写 stderr + 退出。
@@ -136,15 +136,5 @@ fn main() {
     app.restore_ui_state(ui_state);
     if let Err(e) = cpui::run(options, app) {
         startup_fail(&format!("窗口创建失败: {e}"));
-    }
-}
-
-/// 供测试与探针复用：连接状态文字。
-#[allow(dead_code)]
-fn conn_text(conn: ConnState) -> &'static str {
-    match conn {
-        ConnState::Connected => "已连接",
-        ConnState::Connecting => "连接中",
-        ConnState::Disconnected => "未连接",
     }
 }

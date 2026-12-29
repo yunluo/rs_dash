@@ -6,7 +6,7 @@
 use crate::discovery::AgentInfo;
 use crate::state::{AppState, DraftFill};
 use cpui::Ui;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// 单次渲染结果上限（对齐原版 _MAX_RESULTS）
 const MAX_RESULTS: usize = 1000;
@@ -19,28 +19,15 @@ pub struct TopicEntry {
     group_label: String,
 }
 
-/// 群组显示路径相对化，规则与主题菜单一致：ha03/py_agent/ha03_l_cxj → ha03_l_cxj
-fn relative_group_label(factory: &str, group: &str) -> String {
-    let mut label = group.to_string();
-    let prefix = format!("{factory}/");
-    if let Some(rest) = label.strip_prefix(prefix.as_str()) {
-        label = rest.to_string();
-    }
-    if let Some(rest) = label.strip_prefix("py_agent/") {
-        label = rest.to_string();
-    }
-    label
-}
-
-/// 把发现树扁平化为可搜索条目（完整主题去重 + 按主题排序）
+/// 把发现树扁平化为可搜索条目（按主题排序）。
+/// 树内主题已被 DiscoveryParser 去重（seen），无需再建去重集合。
 fn flatten_agent_map(tree: &BTreeMap<String, BTreeMap<String, Vec<AgentInfo>>>) -> Vec<TopicEntry> {
     let mut entries = Vec::new();
-    let mut seen = HashSet::new();
     for (factory, groups) in tree {
         for (group, devices) in groups {
-            let group_label = relative_group_label(factory, group);
+            let group_label = crate::discovery::group_display(factory, group).to_string();
             for d in devices {
-                if d.topic.is_empty() || !seen.insert(d.topic.clone()) {
+                if d.topic.is_empty() {
                     continue;
                 }
                 entries.push(TopicEntry {
@@ -103,11 +90,12 @@ impl TopicSearchView {
 
     /// 当前匹配条目在 `entries` 里的下标（query 未变时复用缓存）。
     fn matched_indices(&mut self) -> &[usize] {
-        let query = self.query.trim().to_string();
-        if self.last_query.as_deref() != Some(query.as_str()) {
-            self.last_query = Some(query.clone());
+        // 先按 &str 比较，query 真变了才分配（每帧一次 to_string 是纯浪费）
+        let query = self.query.trim();
+        if self.last_query.as_deref() != Some(query) {
+            self.last_query = Some(query.to_string());
             self.selected = 0;
-            self.matched_indices = filter_topics(&self.entries, &query);
+            self.matched_indices = filter_topics(&self.entries, query);
         }
         &self.matched_indices
     }
@@ -146,7 +134,6 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
         format!("匹配 {matched_count} / 共 {total} 条")
     };
 
-    let mut query = view.query.clone();
     let mut accept = false;
     let mut selected = view.selected;
 
@@ -155,8 +142,9 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
         .children(|ui| {
             ui.column().w_fill().h(400.0).gap(8.0).children(|ui| {
                 ui.text(count_text).text_size(12.0).text_color(muted);
+                // 直接绑定 view.query（闭包按字段捕获，与后面的 matched/entries 借用不冲突）
                 let input = ui
-                    .text_input(&mut query)
+                    .text_input(&mut view.query)
                     .small()
                     .icon(cpui::IconName::Search)
                     .placeholder("搜索 IP / 设备名 / 主题片段，空格分隔多个关键字")
@@ -203,7 +191,7 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
                                     // 悬停不覆盖选中态，选中行始终可辨认
                                     .hover(move |s| if is_sel { s } else { s.bg(hover_bg) })
                                     .children_with_response(|ui| {
-                                        ui.text(e.topic.clone()).mono().text_color(fg);
+                                        ui.text(&e.topic).mono().text_color(fg);
                                         ui.text(format_args!("{} · {}", e.factory, e.group_label))
                                             .text_size(11.0)
                                             .text_color(muted);
@@ -238,10 +226,7 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
             });
         });
 
-    // 回车 = 采纳当前选中（无匹配保持打开）
-    if ui.action(crate::Action::OpenTopicSearch) {
-        // 快捷键只负责打开对话框（对话框内回车由输入框处理）
-    }
+    // 回车 = 采纳当前选中（无匹配保持打开）；打开快捷键在 app.rs 已处理
     if accept {
         let topic = view
             .matched_indices
@@ -249,7 +234,7 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
             .and_then(|&ix| select_topic(&view.entries, ix))
             .map(str::to_string);
         if let Some(topic) = topic {
-            ui.copy_text(topic.clone());
+            ui.copy_text(&topic);
             state.draft = Some(DraftFill {
                 topic: Some(topic),
                 payload: String::new(),
@@ -257,7 +242,6 @@ pub fn render(view: &mut TopicSearchView, state: &mut AppState, ui: &mut Ui<'_>)
             ui.close_dialog("topic_search");
         }
     }
-    view.query = query;
     view.selected = selected;
 }
 
@@ -282,13 +266,11 @@ mod tests {
     }
 
     #[test]
-    fn relative_group_label_strips_factory_and_py_agent() {
-        assert_eq!(
-            super::relative_group_label("ha03", "ha03/py_agent/ha03_l_cxj"),
-            "ha03_l_cxj"
-        );
-        assert_eq!(super::relative_group_label("ha01", "ha01/g2"), "g2");
-        assert_eq!(super::relative_group_label("ha01", "g2"), "g2");
+    fn group_display_strips_factory_and_py_agent() {
+        use crate::discovery::group_display;
+        assert_eq!(group_display("ha03", "ha03/py_agent/ha03_l_cxj"), "ha03_l_cxj");
+        assert_eq!(group_display("ha01", "ha01/g2"), "g2");
+        assert_eq!(group_display("ha01", "g2"), "g2");
     }
 
     #[test]

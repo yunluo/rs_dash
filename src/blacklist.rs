@@ -57,7 +57,8 @@ pub fn add(patterns: &mut Vec<String>, pattern: &str) -> bool {
     true
 }
 
-/// 从黑名单移除精确条目。
+/// 从黑名单移除精确条目（界面改为按索引移除后仅测试在用）。
+#[cfg(test)]
 pub fn remove(patterns: &mut Vec<String>, pattern: &str) -> bool {
     let before = patterns.len();
     patterns.retain(|x| x != pattern);

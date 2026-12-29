@@ -46,7 +46,7 @@ winresource = "0.1"
 # unsafe 块必须带 SAFETY 注释（当前 2 处均已合规，防止将来新增时漏写）
 undocumented_unsafe_blocks = "warn"
 
-# 默认发布档：体积最小（约 4.4 MB）。
+# 默认发布档：体积最小（实测约 3.6 MB）。
 # opt-level=z 比 "s" 再小一截；panic="abort" 让未捕获的 panic 直接终止进程，
 # 省掉展开/回滚用的展开表。
 # ⚠ 副作用：mqtt_worker 里 catch_unwind 失效——worker 线程 panic 时进程直接退出，
@@ -59,7 +59,7 @@ opt-level = "z"
 panic = "abort"
 
 # 稳妥档：保留 worker 线程 panic 的优雅处理（catch_unwind → ThreadDead 弹框），
-# 体积约 5.9 MB：
+# 体积约 5.0 MB：
 #   cargo build --profile release-safe
 [profile.release-safe]
 inherits = "release"

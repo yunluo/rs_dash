@@ -88,6 +88,9 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
 
     let base = base_path.trim_end_matches('/');
     let mut fetched_any = false;
+    // 服务器不支持 MLST 的标志：**跨厂别共享**且置位后短路——原实现每厂别
+    // 各自重复发现一次，且每个目录条目仍发一次注定失败的 MLST（N+1 往返）
+    let mut mlst_failed = false;
     for factory in FACTORIES {
         let dir = format!("{base}/{factory}");
         let entries = match ftp.nlst(Some(&dir)) {
@@ -101,7 +104,6 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
             }
         };
         let mut ids = Vec::new();
-        let mut mlst_failed = false;
         for entry in entries {
             // nlst 返回的可能是全路径或裸名：取末段作为软件 ID
             let app_id = entry.rsplit('/').next().unwrap_or(&entry).trim().to_string();
@@ -110,17 +112,20 @@ pub fn fetch_ftp_ids(cfg: &Settings) -> Option<BTreeMap<String, Vec<String>>> {
             }
             // 只收目录（软件 ID 是目录名）。mlst 返回事实行
             // （形如 `type=dir;size=...; /path`），直接查 type 事实；
-            // 服务器不支持 MLST 时按目录处理——宁可多显示也不清空清单
-            let is_dir = ftp
-                .mlst(Some(&entry))
-                .map(|line| line.to_ascii_lowercase().contains("type=dir"))
-                .unwrap_or_else(|_| {
-                    if !mlst_failed {
+            // 服务器不支持 MLST 时按目录处理——宁可多显示也不清空清单，
+            // 置位后不再逐条重发注定失败的 MLST（原实现每条目一次 N+1 往返）
+            let is_dir = if mlst_failed {
+                true
+            } else {
+                match ftp.mlst(Some(&entry)) {
+                    Ok(line) => line.to_ascii_lowercase().contains("type=dir"),
+                    Err(_) => {
                         mlst_failed = true;
                         log::info!("软件ID FTP 服务器不支持 MLST，按目录处理全部条目");
+                        true
                     }
-                    true
-                });
+                }
+            };
             if is_dir {
                 ids.push(app_id);
             }

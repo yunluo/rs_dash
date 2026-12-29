@@ -7,6 +7,7 @@
 use crate::state::MsgEntry;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::io::Write as _;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +48,8 @@ impl ExportFormat {
 #[derive(Serialize)]
 struct ExportItem<'a> {
     id: u64,
-    time: &'a str,
+    // 时间在导出时才格式化（MsgEntry.time 是紧凑的 DateTime）
+    time: String,
     topic: &'a str,
     payload: &'a str,
     direction: &'static str,
@@ -57,7 +59,7 @@ impl<'a> From<&'a MsgEntry> for ExportItem<'a> {
     fn from(e: &'a MsgEntry) -> Self {
         Self {
             id: e.id,
-            time: &e.time,
+            time: e.time.timestamp(),
             topic: &e.topic,
             payload: &e.payload,
             direction: if e.sent { "sent" } else { "received" },
@@ -65,45 +67,75 @@ impl<'a> From<&'a MsgEntry> for ExportItem<'a> {
     }
 }
 
-/// JSON 数组（pretty 格式，UTF-8 无 BOM）。
-pub fn to_json(entries: &VecDeque<MsgEntry>) -> String {
+/// JSON 数组（pretty 格式，UTF-8 无 BOM），流式写入 `w`：
+/// 序列化直接进 writer，不在内存里拼整份大字符串（日志最大 16MB 级）。
+pub fn write_json(
+    w: &mut impl std::io::Write,
+    entries: &VecDeque<MsgEntry>,
+) -> serde_json::Result<()> {
     let items: Vec<ExportItem<'_>> = entries.iter().map(ExportItem::from).collect();
-    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_writer_pretty(w, &items)
 }
 
-/// CSV 字段转义：含逗号/双引号/换行时整体加引号，内部双引号翻倍。
-fn csv_escape(field: &str) -> String {
+/// JSON 全量拼到 String（仅测试断言用；正式导出走 write_json 流式写文件）。
+#[cfg(test)]
+pub fn to_json(entries: &VecDeque<MsgEntry>) -> String {
+    let mut buf = Vec::new();
+    if write_json(&mut buf, entries).is_err() {
+        return "[]".to_string();
+    }
+    String::from_utf8(buf).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// CSV 字段转义（追加式，不拷贝整段字段）：
+/// 含逗号/双引号/换行时整体加引号，内部双引号翻倍。
+fn write_escaped_csv(w: &mut impl std::io::Write, field: &str) -> std::io::Result<()> {
     if field.contains([',', '"', '\n', '\r']) {
-        let mut out = String::with_capacity(field.len() + 2);
-        out.push('"');
-        for ch in field.chars() {
-            if ch == '"' {
-                out.push('"');
+        w.write_all(b"\"")?;
+        let bytes = field.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                w.write_all(&bytes[start..=i])?;
+                w.write_all(b"\"")?; // " → ""
+                start = i + 1;
             }
-            out.push(ch);
         }
-        out.push('"');
-        out
+        w.write_all(&bytes[start..])?;
+        w.write_all(b"\"")?;
     } else {
-        field.to_string()
+        w.write_all(field.as_bytes())?;
     }
+    Ok(())
 }
 
-/// CSV 文本：带 UTF-8 BOM（Excel 直接打开不乱码），CRLF 行尾。
-pub fn to_csv(entries: &VecDeque<MsgEntry>) -> String {
-    let mut out = String::from("\u{feff}id,time,direction,topic,payload\r\n");
+/// CSV 流式写入：带 UTF-8 BOM（Excel 直接打开不乱码），CRLF 行尾。
+pub fn write_csv(
+    w: &mut impl std::io::Write,
+    entries: &VecDeque<MsgEntry>,
+) -> std::io::Result<()> {
+    w.write_all("\u{feff}id,time,direction,topic,payload\r\n".as_bytes())?;
     for e in entries {
-        let dir = if e.sent { "sent" } else { "received" };
-        out.push_str(&format!(
-            "{},{},{},{},{}\r\n",
-            e.id,
-            csv_escape(&e.time),
-            dir,
-            csv_escape(&e.topic),
-            csv_escape(&e.payload),
-        ));
+        write!(w, "{},", e.id)?;
+        write_escaped_csv(w, &e.time.timestamp())?;
+        w.write_all(b",")?;
+        w.write_all(if e.sent { b"sent" } else { b"received" })?;
+        w.write_all(b",")?;
+        write_escaped_csv(w, &e.topic)?;
+        w.write_all(b",")?;
+        write_escaped_csv(w, &e.payload)?;
+        w.write_all(b"\r\n")?;
     }
-    out
+    Ok(())
+}
+
+/// CSV 全量拼到 String（仅测试断言用；正式导出走 write_csv 流式写文件）。
+#[cfg(test)]
+pub fn to_csv(entries: &VecDeque<MsgEntry>) -> String {
+    let mut buf = Vec::new();
+    let _ = write_csv(&mut buf, entries);
+    // write_csv 只写合法 UTF-8 字节（BOM + 原文字段），转换不会失败
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// 导出到文件；保存对话框未写扩展名时补默认扩展名。
@@ -113,7 +145,9 @@ pub fn with_default_extension(path: &mut std::path::PathBuf, format: ExportForma
     }
 }
 
-/// 写入文件，返回导出的消息条数。
+/// 流式写入文件，返回导出的消息条数：
+/// 序列化经 BufWriter 直接落盘，内存峰值与日志总量无关（原来要整份拼出大字符串，
+/// 最坏 16MB 级，且发生在 UI 线程上）。
 pub fn export_to_file(
     path: &Path,
     entries: &VecDeque<MsgEntry>,
@@ -124,11 +158,13 @@ pub fn export_to_file(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let data = match format {
-        ExportFormat::Json => to_json(entries),
-        ExportFormat::Csv => to_csv(entries),
-    };
-    std::fs::write(path, data)?;
+    let file = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::new(file);
+    match format {
+        ExportFormat::Json => write_json(&mut w, entries)?,
+        ExportFormat::Csv => write_csv(&mut w, entries)?,
+    }
+    w.flush()?;
     let n = entries.len();
     log::info!(
         "导出 {} 条消息至 {} ({})",
@@ -151,7 +187,15 @@ mod tests {
     fn entry(id: u64, sent: bool, topic: &str, payload: &str) -> MsgEntry {
         MsgEntry {
             id,
-            time: "2026-12-18 10:00:00".to_string(),
+            time: crate::time_util::DateTime {
+                year: 2026,
+                month: 12,
+                day: 18,
+                hour: 10,
+                minute: 0,
+                second: 0,
+                millis: 0,
+            },
             topic: topic.to_string(),
             payload: payload.to_string(),
             sent,

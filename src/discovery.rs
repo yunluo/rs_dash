@@ -42,6 +42,16 @@ pub fn factory_of(first_segment: &str) -> Option<&'static str> {
         .copied()
 }
 
+/// 群组显示名：去掉「厂别/」与「py_agent/」前缀（mqtt_dash 规则）。
+/// 状态栏主题菜单与主题搜索共用；返回借用切片（无前缀时原样返回）。
+pub fn group_display<'a>(factory: &str, group: &'a str) -> &'a str {
+    let rest = group
+        .strip_prefix(factory)
+        .and_then(|r| r.strip_prefix('/'))
+        .unwrap_or(group);
+    rest.strip_prefix("py_agent/").unwrap_or(rest)
+}
+
 /// 解析 hello 响应：`{f}/py_agent/result`，payload JSON 含 filename=cmd:hello + client_id（"群组/设备"）。
 /// hello 响应只需要 filename 与 client_id 两个字段（其余字段跳过不分配）。
 #[derive(serde::Deserialize)]
@@ -157,15 +167,22 @@ impl DiscoveryParser {
     }
 
     fn insert(&mut self, info: AgentInfo) -> bool {
-        if !self.seen.insert(info.topic.clone()) {
-            return false;
-        }
-        self.tree
+        let devices = self
+            .tree
             .entry(info.factory.clone())
             .or_default()
             .entry(info.group.clone())
-            .or_default()
-            .push(info);
+            .or_default();
+        // 按设备名有序插入：状态栏主题菜单直接按树序遍历，不再每帧 clone+排序。
+        // 同群组同名设备（device 含 IP，正常唯一）视为同一条。
+        let pos = devices.binary_search_by(|d| d.device.as_str().cmp(info.device.as_str()));
+        if pos.is_ok() {
+            return false;
+        }
+        if !self.seen.insert(info.topic.clone()) {
+            return false;
+        }
+        devices.insert(pos.unwrap_err(), info);
         true
     }
 

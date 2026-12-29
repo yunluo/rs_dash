@@ -254,14 +254,9 @@ fn backup_unparsable(path: &Path) {
     }
 }
 
-/// 保存（2 空格缩进，与 mqtt_dash 观感一致）
+/// 保存（2 空格缩进，与 mqtt_dash 观感一致）；原子写，中途被杀不留半截文件
 pub fn save_commands(path: &Path, commands: &[Command]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(commands)?;
-    std::fs::write(path, json)?;
-    Ok(())
+    crate::store::write_json_atomic(path, commands)
 }
 
 #[cfg(test)]

@@ -445,17 +445,23 @@ pub struct MessageLogView {
     cache_key: Option<CacheKey>,
     /// 单字符宽度缓存（等宽字体下 ASCII 宽度相同）
     widths: HashMap<char, f32>,
-    /// 右键菜单指向的消息快照（菜单打开期间保持不变）
-    context_entry: Option<MsgEntry>,
+    /// 右键菜单指向的消息 id（菜单打开期间按 id 借用 entries，
+    /// 不再每帧克隆整条消息；id 全局单调递增，日志裁剪/清空后自然失效）
+    context_id: Option<u64>,
     /// 日志文本选区（拖动/双击/三击/Ctrl+C 自由复制）
     selection: Option<TextSelection>,
     /// 主键按下后正在拖选
     selecting: bool,
+    /// 已跟随到的最新消息 id（新消息到达时强制滚到底，见 render_list）
+    followed_id: u64,
     /// 右键「重发」被拦截时的提示（由 RootApp 转交 DialogsView 弹窗）
     pub pending_notice: Option<PublishNotice>,
     /// 上一帧日志列表矩形（仅无头测试用来定位指针）
     #[cfg(test)]
     last_list_rect: Option<cpui::Rect>,
+    /// 上一帧日志列表是否停在末尾（仅无头测试用来验证自动贴底）
+    #[cfg(test)]
+    last_at_end: Option<bool>,
 }
 
 impl Default for MessageLogView {
@@ -470,12 +476,15 @@ impl Default for MessageLogView {
             cache: LogCache::new(),
             cache_key: None,
             widths: HashMap::new(),
-            context_entry: None,
+            context_id: None,
             selection: None,
             selecting: false,
+            followed_id: 0,
             pending_notice: None,
             #[cfg(test)]
             last_list_rect: None,
+            #[cfg(test)]
+            last_at_end: None,
         }
     }
 }
@@ -726,7 +735,7 @@ fn message_spans(
     query_lower: &str,
 ) -> Vec<(usize, usize, SegStyle)> {
     let arrow = if e.sent { "→" } else { "←" };
-    let time_end = e.time.len() + 2; // "[time]" 全 ASCII
+    let time_end = crate::time_util::TIMESTAMP_BYTES + 2; // "[time]" 全 ASCII
     let arrow_start = time_end + 1;
     let arrow_end = arrow_start + arrow.len();
     let sep_start = payload_offset + payload_text.len() + 1; // payload 后的 '\n'
@@ -832,7 +841,7 @@ fn message_lines(
     max_w: f32,
     widths: &mut HashMap<char, f32>,
 ) -> Vec<LogLine> {
-    let (block, payload_offset) = format_block(&e.time, arrow_of(e), &e.topic, payload_text);
+    let (block, payload_offset) = format_block(&e.time.timestamp(), arrow_of(e), &e.topic, payload_text);
     let spans = message_spans(e, payload_text, payload_offset, query, query_lower);
     let mut cw = CharWidths::new(fs, font, widths);
     build_lines(&block, &spans, &mut cw, max_w)
@@ -854,7 +863,7 @@ fn message_metrics(
     widths: &mut HashMap<char, f32>,
 ) -> (usize, usize) {
     let mut cw = CharWidths::new(fs, font, widths);
-    let header = format!("[{}] {} {}", e.time, arrow_of(e), e.topic);
+    let header = format!("[{}] {} {}", e.time.timestamp(), arrow_of(e), e.topic);
     let mut lines = wrap_ranges(&mut cw, &header, 0, max_w).len();
     for phys in payload_text.split('\n') {
         lines += wrap_ranges(&mut cw, phys, 0, max_w).len();
@@ -1292,13 +1301,14 @@ fn toolbar_dir_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
 
 fn toolbar_search_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
     let muted = ui.theme().muted_foreground;
-    let mut query = view.query.clone();
     // 与发布栏主题框一致：去掉 cpui 输入框聚焦时的 3px 外焦点环，
     // 只保留 1px 主色边框
     let input_theme = crate::theme::input_theme(ui.theme());
-    // 吃满行内剩余宽度：宽窗口下拉长，窄窗口两行布局里同样铺满第一行
+    // 吃满行内剩余宽度：宽窗口下拉长，窄窗口两行布局里同样铺满第一行。
+    // 直接绑定 view.query（原实现每帧先 clone 一份查询词再回写，纯属浪费；
+    // 输入原样保留含尾部空格，trim 在匹配侧做）
     let input = ui.with_theme(input_theme, |ui| {
-        ui.text_input(&mut query)
+        ui.text_input(&mut view.query)
             .small()
             .icon(cpui::IconName::Search)
             .placeholder("筛选消息内容…")
@@ -1307,9 +1317,6 @@ fn toolbar_search_group(view: &mut MessageLogView, ui: &mut Ui<'_>) {
             .response()
     });
     if input.changed() {
-        // 原样保留输入（含尾部空格；trim 在匹配侧做）：
-        // 每帧回写 trim 后的值会把刚敲的空格吞掉，导致无法键入带空格的查询词。
-        view.query = query;
         view.nav_index = 0;
     }
     // Ctrl+F：显式把焦点给搜索框（autofocus 只在控件首次出现时生效，
@@ -1393,7 +1400,7 @@ fn toolbar_clear_group(view: &mut MessageLogView, state: &mut AppState, ui: &mut
         view.cache_key = None;
         view.widths.clear();
         view.widths.shrink_to_fit();
-        view.context_entry = None;
+        view.context_id = None;
         view.selection = None;
         view.selecting = false;
         view.nav_index = 0;
@@ -1406,6 +1413,13 @@ enum ContextAction {
     Fill,
     Resend,
     Blacklist,
+}
+
+/// 按 id 二分定位消息（id 全局单调递增，entries 保持升序；
+/// 原实现右键定位与重发都从头线性扫，这里一并换成二分）。
+fn entry_by_id(entries: &VecDeque<MsgEntry>, id: u64) -> Option<&MsgEntry> {
+    let ix = entries.binary_search_by(|e| e.id.cmp(&id)).ok()?;
+    entries.get(ix)
 }
 
 /// 指针位置 → 列表显示行下标（用于右键命中具体消息）。
@@ -1584,7 +1598,9 @@ fn render_list(
     let row_h = (view.font_size * 1.45).max(14.0);
     let font_size = view.font_size;
     let selection = view.selection;
-    // 默认始终自动滚动到最新消息（新消息到达时保持贴底；用户手动上滚后不强行拉回）
+    // 自动滑动到最新消息：新消息一到达就滚到底（与原 py 版「自动滚动」一致，
+    // 即使刚才在翻阅历史也跟着走），否则只看最新一条。
+    // 静止时保留用户的手动滚动位置；stick_to_end 负责窗口/分栏尺寸变化后仍贴底。
     let list = ui
         .list(line_count)
         .row_height(row_h)
@@ -1602,8 +1618,19 @@ fn render_list(
             });
         }
     });
+    // 有新消息（id 递增）→ 本帧直接滚到末尾；键盘 Home/PgUp 在下面处理，仍优先于跟随
+    if let Some(newest) = entries.back().map(|e| e.id) {
+        if newest != view.followed_id {
+            view.followed_id = newest;
+            ui.scroll_to_end(&resp);
+        }
+    }
 
     // 键盘滚动：Home/End/PgUp/PgDn（输入框聚焦时按键被输入框优先消费）
+    #[cfg(test)]
+    {
+        view.last_at_end = Some(ui.is_scrolled_to_end(&resp));
+    }
     let page = (resp.rect().h / row_h).max(1.0);
     if ui.action(crate::Action::ScrollLogHome) {
         ui.set_scroll_offset(&resp, 0.0);
@@ -1774,33 +1801,34 @@ fn render_list(
     }
 
     // 右键定位消息 + 上下文菜单（复制主题/载荷、填入发布栏、重发）。
-    // 列表响应只告诉「列表内发生了右键」，用指针坐标换算显示行再映射到消息。
+    // 列表响应只告诉「列表内发生了右键」，用指针坐标换算显示行再映射到消息 id；
+    // 菜单打开期间每帧只按 id 借用 entries（原来每帧克隆整条消息，payload 最多 64KB）
     if resp.secondary_clicked() {
-        view.context_entry = None;
+        view.context_id = None;
         if let Some(pointer) = ui.input().pointer {
             let off = ui.scroll_offset(&resp);
             if let Some(line_ix) = row_at_pointer(pointer, resp.rect(), off, row_h, line_count) {
-                if let Some(id) = view.cache.entry_id_at_line(line_ix) {
-                    if let Some(entry) = state.entries.iter().rev().find(|e| e.id == id) {
-                        view.context_entry = Some(entry.clone());
-                    }
-                }
+                view.context_id = view.cache.entry_id_at_line(line_ix);
             }
         }
     }
-    if let Some(entry) = view.context_entry.clone() {
+    let ctx_id = view.context_id;
+    if let Some(id) = ctx_id {
         let chosen = ui.context_menu(&resp).children(|ui| {
+            let entry = entry_by_id(entries, id);
             let mut action = None;
             if view.selection.is_some_and(|s| !s.is_empty())
                 && ui.menu_item("复制选中内容").clicked()
             {
                 action = Some(ContextAction::CopySelection);
             }
-            if ui.menu_item("复制主题").clicked() {
-                ui.copy_text(entry.topic.clone());
-            }
-            if ui.menu_item("复制载荷").clicked() {
-                ui.copy_text(entry.payload.clone());
+            if let Some(e) = entry {
+                if ui.menu_item("复制主题").clicked() {
+                    ui.copy_text(&e.topic);
+                }
+                if ui.menu_item("复制载荷").clicked() {
+                    ui.copy_text(&e.payload);
+                }
             }
             ui.menu_separator();
             if ui.menu_item("填入发布栏").clicked() {
@@ -1816,7 +1844,8 @@ fn render_list(
             action
         });
         match chosen {
-            None => view.context_entry = None,
+            None => view.context_id = None,
+            Some(None) => {}
             Some(Some(ContextAction::CopySelection)) => {
                 if let Some(sel) = view.selection.filter(|s| !s.is_empty()) {
                     let fs = ui.font_system();
@@ -1835,24 +1864,34 @@ fn render_list(
                     }
                 }
             }
+            // 动作触发帧才按 id 取出所需字段（菜单悬停帧零拷贝）
             Some(Some(ContextAction::Fill)) => {
-                state.draft = Some(DraftFill {
-                    topic: Some(entry.topic.clone()),
-                    payload: entry.payload.clone(),
-                });
+                if let Some((topic, payload)) =
+                    entry_by_id(entries, id).map(|e| (e.topic.clone(), e.payload.clone()))
+                {
+                    state.draft = Some(DraftFill {
+                        topic: Some(topic),
+                        payload,
+                    });
+                }
             }
             Some(Some(ContextAction::Resend)) => {
-                if let Some(notice) = do_publish(state, mqtt, &entry.topic, &entry.payload) {
-                    view.pending_notice = Some(notice);
+                if let Some((topic, payload)) =
+                    entry_by_id(entries, id).map(|e| (e.topic.clone(), e.payload.clone()))
+                {
+                    if let Some(notice) = do_publish(state, mqtt, &topic, &payload) {
+                        view.pending_notice = Some(notice);
+                    }
                 }
             }
             Some(Some(ContextAction::Blacklist)) => {
-                if crate::blacklist::add(&mut state.topic_blacklist, &entry.topic) {
-                    log::info!("加入主题黑名单: {}", entry.topic);
-                    crate::widgets::dialogs::save_subscribe_config(state);
+                if let Some(topic) = entry_by_id(entries, id).map(|e| e.topic.clone()) {
+                    if crate::blacklist::add(&mut state.topic_blacklist, &topic) {
+                        log::info!("加入主题黑名单: {topic}");
+                        crate::widgets::dialogs::save_subscribe_config(state);
+                    }
                 }
             }
-            Some(None) => {}
         }
     }
     // 放回 cache_key（与函数开头的 take 配对）
@@ -1866,10 +1905,23 @@ mod tests {
     fn entry(id: u64, sent: bool, payload: &str) -> MsgEntry {
         MsgEntry {
             id,
-            time: "2026-12-04 12:00:00".to_string(),
+            time: test_time(),
             topic: "smoke/log".to_string(),
             payload: payload.to_string(),
             sent,
+        }
+    }
+
+    /// 与旧固定时间字符串 "2026-12-04 12:00:00" 等值的 DateTime
+    fn test_time() -> crate::time_util::DateTime {
+        crate::time_util::DateTime {
+            year: 2026,
+            month: 12,
+            day: 4,
+            hour: 12,
+            minute: 0,
+            second: 0,
+            millis: 0,
         }
     }
 
@@ -1957,7 +2009,7 @@ mod tests {
         let font = Font::mono(12.0);
         let e = entry(1, false, "{\"temp\":22.0}");
         let payload_text = e.payload.clone();
-        let (block, payload_offset) = format_block(&e.time, "←", &e.topic, &payload_text);
+        let (block, payload_offset) = format_block(&e.time.timestamp(), "←", &e.topic, &payload_text);
         let spans = message_spans(&e, &payload_text, payload_offset, "", "");
         let mut widths = std::collections::HashMap::new();
         let mut cw = CharWidths::new(&fs, font, &mut widths);
@@ -1985,7 +2037,7 @@ mod tests {
     #[test]
     fn spans_cover_header_and_payload() {
         let e = entry(1, true, "abc");
-        let (block, offset) = format_block(&e.time, "→", &e.topic, &e.payload);
+        let (block, offset) = format_block(&e.time.timestamp(), "→", &e.topic, &e.payload);
         let spans = message_spans(&e, &e.payload, offset, "b", "b");
         // 时间段
         assert_eq!(spans[0].0, 0);
@@ -2368,5 +2420,52 @@ mod tests {
         assert!(copied.contains("second"));
         // 第一条消息末尾的物理行是分隔线，两条消息之间应换行
         assert!(copied.contains("\n"));
+    }
+
+    /// 消息历史框自动滑动：新消息到达后滚到末尾，最新一条始终可见。
+    #[test]
+    fn stays_at_the_newest_message_as_entries_arrive() {
+        let mut d = LogDriver::new("hello");
+        // 400px 视口约 20 行，每条消息 3 行，40 条必定溢出
+        for i in 0..40 {
+            d.app
+                .state
+                .push_entry("smoke/log".to_string(), format!("m{i}"), false);
+        }
+        d.frame();
+        d.frame();
+        assert_eq!(d.app.view.last_at_end, Some(true), "灌满后应停在末尾");
+        // 继续来新消息：每一帧后都应仍贴底（不残留旧滚动位置）
+        for i in 0..5 {
+            d.app
+                .state
+                .push_entry("smoke/log".to_string(), format!("n{i}"), false);
+            d.frame();
+            d.frame();
+            assert_eq!(
+                d.app.view.last_at_end,
+                Some(true),
+                "第 {i} 条新消息后应仍贴在末尾"
+            );
+        }
+        // 用户上滚看历史：静止时停在原处
+        let rect = d.rect();
+        d.ctx.input.pointer = Some((rect.x + 20.0, rect.y + 20.0));
+        d.ctx.input.scroll = -240.0;
+        d.frame();
+        d.frame();
+        d.ctx.input.scroll = 0.0;
+        assert_eq!(d.app.view.last_at_end, Some(false), "上滚后应离开末尾");
+        // 但新消息一到，必须自动滑回最新一条
+        d.app
+            .state
+            .push_entry("smoke/log".to_string(), "after-scroll".to_string(), false);
+        d.frame();
+        d.frame();
+        assert_eq!(
+            d.app.view.last_at_end,
+            Some(true),
+            "上滚状态下新消息到达也应滑到最新"
+        );
     }
 }

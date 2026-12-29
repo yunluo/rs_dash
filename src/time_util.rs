@@ -14,6 +14,10 @@ pub struct DateTime {
     pub millis: u32,
 }
 
+/// [`DateTime::timestamp`] 输出的字节数（`YYYY-MM-DD HH:MM:SS` 全 ASCII），
+/// 供日志头部按常量计算列宽/分段，无需先格式化成字符串再取长度。
+pub const TIMESTAMP_BYTES: usize = 19;
+
 impl DateTime {
     /// `YYYYMMDD`
     pub fn ymd(&self) -> String {

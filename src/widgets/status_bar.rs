@@ -4,9 +4,9 @@
 //! 布局照搬原 gpui 版本：左侧 LED + 状态 + 服务器 + 客户端，中间一排下拉按钮，
 //! 右侧统计读数（标签灰、数值亮且等宽）。
 
-use crate::discovery::AgentInfo;
 use crate::state::{AppState, ConnState, DraftFill};
 use cpui::{Color, IconName, Style, Ui};
+use std::fmt::Write as _;
 
 /// 群组内设备数超过该阈值时，显示名去掉「群组_」前缀（对齐 mqtt_dash）
 const SIMPLIFY_THRESHOLD: usize = 100;
@@ -14,9 +14,24 @@ const SIMPLIFY_THRESHOLD: usize = 100;
 /// 常用命令项 tooltip 的字符上限（对齐 mqtt_dash 的 `payload[:200]`）。
 const PAYLOAD_TOOLTIP_CHARS: usize = 200;
 
-/// 常用命令项的 tooltip：payload 的前 200 个字符；空 payload 返回空串（不显示）。
+/// 常用命令项的 tooltip：payload 的前 200 个字符。
+/// 零分配 Display——cpui 的 tooltip 接受 `impl Display`，渲染时才写入共享缓冲，
+/// 菜单打开期间不再每帧为每条命令 collect 一份截断字符串。
+struct PayloadHint<'a>(&'a str);
+
+impl std::fmt::Display for PayloadHint<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for ch in self.0.chars().take(PAYLOAD_TOOLTIP_CHARS) {
+            f.write_char(ch)?;
+        }
+        Ok(())
+    }
+}
+
+/// 常用命令项的 tooltip 文本（仅测试断言用；渲染走零分配的 [`PayloadHint`]）。
+#[cfg(test)]
 fn payload_tooltip(payload: &str) -> String {
-    payload.chars().take(PAYLOAD_TOOLTIP_CHARS).collect()
+    PayloadHint(payload).to_string()
 }
 
 /// 窄窗口（宽度小于该值）状态栏改用两行排布。
@@ -49,18 +64,10 @@ impl StatusBarView {
             ConnState::Disconnected => t.danger,
         }
     }
-
-    fn status_text(conn: ConnState) -> &'static str {
-        match conn {
-            ConnState::Connected => "已连接",
-            ConnState::Connecting => "连接中",
-            ConnState::Disconnected => "未连接",
-        }
-    }
 }
 
 /// 统计项：标签灰、数值亮且等宽（仪器面板式读数）
-fn stat(ui: &mut Ui<'_>, label: &'static str, value: String, muted: Color) {
+fn stat(ui: &mut Ui<'_>, label: &'static str, value: impl std::fmt::Display, muted: Color) {
     ui.row().gap(4).items_center().children(|ui| {
         ui.text(label).text_color(muted);
         ui.text(value).mono();
@@ -87,11 +94,6 @@ pub fn render(
     } else {
         format!("{}:{}", state.host, state.port)
     };
-    let client = if state.client_id.is_empty() {
-        "-".to_string()
-    } else {
-        state.client_id.clone()
-    };
     let duration = state
         .started_at
         .map(|t0| {
@@ -106,10 +108,6 @@ pub fn render(
         state.stats_sent,
     );
     let discovery_count = state.discovery.total();
-    let screen_tooltip = state
-        .screen_url
-        .clone()
-        .unwrap_or_else(|| "截图链接（发送 cmd:screen 后自动更新）".to_string());
     let software_total: usize = state.software_ids.values().map(|v| v.len()).sum();
     let fav_count = state.commands.iter().filter(|c| c.favorite).count();
     // 窄窗口（最小 900）放不下「左侧全部信息 + 右侧统计」一行：
@@ -120,22 +118,23 @@ pub fn render(
     let compact = avail < COMPACT_BREAKPOINT;
 
     let stats_items = |ui: &mut Ui<'_>| {
-        stat(ui, "时长:", duration.clone(), muted);
-        stat(ui, "速率:", format!("{rate:.1}/s"), muted);
-        stat(ui, "订阅:", subs.to_string(), muted);
-        stat(ui, "消息:", recv.to_string(), muted);
-        stat(ui, "发送:", sent.to_string(), muted);
+        stat(ui, "时长:", &duration, muted);
+        stat(ui, "速率:", format_args!("{rate:.1}/s"), muted);
+        stat(ui, "订阅:", subs, muted);
+        stat(ui, "消息:", recv, muted);
+        stat(ui, "发送:", sent, muted);
     };
 
     let mut left_items = |ui: &mut Ui<'_>| {
         // LED + 状态文字 + 服务器 + 客户端（连接信息等宽）
         ui.container(Style::row().size(8.0, 8.0).rounded(4.0).bg(dot_color));
-        ui.text(StatusBarView::status_text(conn)).text_color(dot_color);
+        ui.text(conn.text()).text_color(dot_color);
         if !host_port.is_empty() {
-            ui.text(host_port.clone()).mono();
+            ui.text(&host_port).mono();
         }
         ui.text("客户端:").text_color(muted);
-        ui.text(client.clone()).mono();
+        ui.text(if state.client_id.is_empty() { "-" } else { &state.client_id })
+            .mono();
 
         // 软件 ID 清单（FTP 每小时拉取）：厂别子菜单 → 点击复制软件 ID
         let software_btn = ui.button(if software_total == 0 {
@@ -156,10 +155,10 @@ pub fn render(
                 return;
             }
             for (factory, ids) in &state.software_ids {
-                ui.submenu(factory.clone()).children(|ui| {
+                ui.submenu(factory).children(|ui| {
                     for id in ids {
-                        if ui.menu_item(id.clone()).clicked() {
-                            ui.copy_text(id.clone());
+                        if ui.menu_item(id).clicked() {
+                            ui.copy_text(id);
                         }
                     }
                 });
@@ -194,46 +193,32 @@ pub fn render(
                 return;
             }
             for (factory, groups) in disc_tree {
-                let factory_label = factory.clone();
-                ui.submenu(factory_label).children(|ui| {
+                ui.submenu(factory).children(|ui| {
                     for (group, devices) in groups {
-                        // 群组显示名：去掉厂级与 py_agent 前缀（mqtt_dash 规则）
-                        let mut group_label = group.clone();
-                        let prefix = format!("{factory}/");
-                        if let Some(rest) = group_label.strip_prefix(&prefix) {
-                            group_label = rest.to_string();
-                        }
-                        if let Some(rest) = group_label.strip_prefix("py_agent/") {
-                            group_label = rest.to_string();
-                        }
+                        // 群组显示名：去掉厂级与 py_agent 前缀（mqtt_dash 规则，与主题搜索共用）
+                        let group_label = crate::discovery::group_display(factory, group);
                         // 条目数超阈值时显示名去掉「群组_」前缀（仅显示简化）
                         let simplify = devices.len() > SIMPLIFY_THRESHOLD;
                         let name_prefix = format!("{group_label}_");
-                        let mut items: Vec<(String, AgentInfo)> = devices
-                            .iter()
-                            .map(|d| {
-                                let mut label = d.device.clone();
-                                if simplify {
-                                    if let Some(rest) = label.strip_prefix(&name_prefix) {
-                                        if !rest.is_empty() {
-                                            label = rest.to_string();
-                                        }
-                                    }
-                                }
-                                (label, d.clone())
-                            })
-                            .collect();
-                        items.sort_by(|a, b| a.0.cmp(&b.0));
-                        ui.submenu(group_label.clone()).children(|ui| {
-                            for (label, d) in &items {
-                                let topic = d.topic.clone();
+                        ui.submenu(group_label).children(|ui| {
+                            // 设备已按名称有序入树（DiscoveryParser::insert），直接遍历：
+                            // 打开菜单期间不再每帧 clone 全部设备 + 排序
+                            for d in devices {
                                 // 只对接 py_agent，条目不带 agent 类型前缀；tooltip 显示完整主题
                                 // （条目多时显示名去掉了「群组_」前缀，全貌只在这里可见，对齐 mqtt_dash）
-                                if ui.menu_item(label.clone()).tooltip(&topic).clicked() {
-                                    // 复制完整主题 + 填充发布栏主题
-                                    ui.copy_text(topic.clone());
+                                let label = if simplify {
+                                    d.device
+                                        .strip_prefix(&name_prefix)
+                                        .filter(|r| !r.is_empty())
+                                        .unwrap_or(&d.device)
+                                } else {
+                                    &d.device
+                                };
+                                if ui.menu_item(label).tooltip(&d.topic).clicked() {
+                                    // 复制完整主题 + 填充发布栏主题（点击瞬间才拷贝）
+                                    ui.copy_text(&d.topic);
                                     state.draft = Some(DraftFill {
-                                        topic: Some(topic.clone()),
+                                        topic: Some(d.topic.clone()),
                                         payload: String::new(),
                                     });
                                 }
@@ -259,10 +244,10 @@ pub fn render(
             }
             let mut picked = None;
             for (i, c) in state.commands.iter().enumerate().filter(|(_, c)| c.favorite) {
-                let mut item = ui.menu_item(c.name.clone());
+                let mut item = ui.menu_item(&c.name);
                 // tooltip 显示 payload 前 200 字符，空 payload 不显示（对齐 mqtt_dash）
                 if !c.payload.is_empty() {
-                    item = item.tooltip(payload_tooltip(&c.payload));
+                    item = item.tooltip(PayloadHint(&c.payload));
                 }
                 if item.clicked() {
                     picked = Some(i);
@@ -281,7 +266,14 @@ pub fn render(
             .outline()
             .small()
             .response();
-        ui.tooltip(&screen_btn, screen_tooltip.clone());
+        // tooltip 直接借用（不跨闭包留存，避免与下面的 &mut state 冲突）
+        ui.tooltip(
+            &screen_btn,
+            state
+                .screen_url
+                .as_deref()
+                .unwrap_or("截图链接（发送 cmd:screen 后自动更新）"),
+        );
         if screen_btn.clicked() {
             match state.screen_url.clone() {
                 Some(url) => crate::win32::open_url(&url),

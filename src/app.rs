@@ -65,6 +65,8 @@ pub struct RootApp {
     last_saved_ui: crate::store::UiState,
     /// 上次检查/写盘时间（节流到约 1s 一次）
     last_save_at: Option<std::time::Instant>,
+    /// 上次主题历史写盘时间（发布置脏后按 1s 节流落盘）
+    last_topic_save_at: Option<std::time::Instant>,
     /// 启动时恢复的最大化状态，首帧应用一次
     pending_maximized: bool,
 }
@@ -97,6 +99,7 @@ impl RootApp {
             f11_was_down: false,
             last_saved_ui: crate::store::UiState::default(),
             last_save_at: None,
+            last_topic_save_at: None,
             pending_maximized: false,
         }
     }
@@ -176,6 +179,35 @@ impl RootApp {
         }
         self.last_save_at = Some(now);
         self.save_ui_state_now(ui);
+    }
+
+    /// 主题历史立即落盘（节流到期 / 退出前 flush 共用）
+    fn flush_topic_history(&mut self) {
+        if !self.state.topic_history_dirty {
+            return;
+        }
+        self.state.topic_history_dirty = false;
+        self.last_topic_save_at = Some(std::time::Instant::now());
+        if let Err(e) = crate::store::save_topic_history(
+            std::path::Path::new("db/topic_history.json"),
+            &self.state.topic_history,
+        ) {
+            log::warn!("保存主题历史失败: {e}");
+        }
+    }
+
+    /// 主题历史：发布只置脏（publish_bar::do_publish），这里按 1s 节流统一落盘
+    fn maybe_save_topic_history(&mut self) {
+        if !self.state.topic_history_dirty {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(t) = self.last_topic_save_at {
+            if now.duration_since(t) < std::time::Duration::from_secs(1) {
+                return;
+            }
+        }
+        self.flush_topic_history();
     }
 
     /// 把发布/重发提示转成对话框层状态（由 dialogs::render 每帧声明）
@@ -652,6 +684,8 @@ impl App for RootApp {
 
         // 窗口位置/大小/最大化、日志字号、发布栏高度：约 1s 检查一次，变化才写盘
         self.maybe_save_ui_state(ui);
+        // 主题历史：发布时置脏，这里按 1s 节流落盘
+        self.maybe_save_topic_history();
     }
 
     /// Waker 唤醒时先跑这里：取走后台事件，然后才画帧。
@@ -660,6 +694,8 @@ impl App for RootApp {
         // 就必须自己保留：点标题栏 ❌ 走的是 close_window（只删窗口），漏掉这条会
         // 出现「界面消失但 rs_dash.exe 残留」。
         if app.windows().is_empty() {
+            // 退出兜底：节流窗口内最后一次发布的历史也要落盘
+            self.flush_topic_history();
             app.quit();
             return;
         }

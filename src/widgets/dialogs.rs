@@ -507,14 +507,13 @@ fn render_subscribe(
         ui.column().w_fill().gap(8.0).children(|ui| {
             // 行必须 w_fill：否则输入框的 w_fill 在自适应宽度的行里会塌成一小格
             ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                // 输入即留在草稿里，点「订阅」时才提交
                 let input = ui
                     .text_input(&mut view.sub_topic)
                     .small()
                     .w_fill()
                     .placeholder("主题（支持 # 和 + 通配）");
-                if input.changed() {
-                    // 输入即留在草稿里，点「订阅」时才提交
-                }
+                let _ = input.changed();
                 if ui.button("订阅").primary().small().clicked() {
                     add = true;
                 }
@@ -562,25 +561,29 @@ fn render_subscribe(
             if state.subscriptions.is_empty() {
                 ui.text("（暂无订阅）").muted();
             } else {
-                let subs = state.subscriptions.clone();
                 // 行高约 24 + gap 2：内容高度刚好贴合，超出 280 才出现滚动条
-                let list_h = (subs.len() as f32 * 26.0 - 2.0).clamp(24.0, 280.0);
+                let list_h = (state.subscriptions.len() as f32 * 26.0 - 2.0).clamp(24.0, 280.0);
+                // 按索引借用渲染（原来每帧 clone 整张订阅表）；点击帧才移除
+                let mut removed = None;
                 ui.scroll().w_fill().h(list_h).gap(2.0).children(|ui| {
-                    for topic in subs {
+                    for (i, topic) in state.subscriptions.iter().enumerate() {
                         ui.row().w_fill().items_center().gap(8.0).children(|ui| {
                             ui.row().w_fill().items_center().children(|ui| {
-                                ui.text(topic.clone()).truncate();
+                                ui.text(topic).truncate();
                             });
                             if ui.button("取消订阅").ghost().small().clicked() {
-                                mqtt.unsubscribe(topic.clone());
-                                state.subscriptions.retain(|x| *x != topic);
-                                // 手动退订也清掉自动订阅记录，避免 LRU 之后又退订一次
-                                state.auto_result_subs.retain(|x| *x != topic);
-                                state.stats_subs = state.subscriptions.len() as u64;
+                                removed = Some(i);
                             }
                         });
                     }
                 });
+                if let Some(i) = removed {
+                    let topic = state.subscriptions.remove(i);
+                    mqtt.unsubscribe(topic.clone());
+                    // 手动退订也清掉自动订阅记录，避免 LRU 之后又退订一次
+                    state.auto_result_subs.retain(|x| *x != topic);
+                    state.stats_subs = state.subscriptions.len() as u64;
+                }
             }
             ui.separator();
             // 订阅主题黑名单：命中（含 # / + 通配）的消息直接忽略，避免订阅 # 后被噪声刷屏
@@ -608,21 +611,26 @@ fn render_subscribe(
             if state.topic_blacklist.is_empty() {
                 ui.text("（暂无黑名单）").muted();
             } else {
-                let patterns = state.topic_blacklist.clone();
-                let list_h = (patterns.len() as f32 * 26.0 - 2.0).clamp(24.0, 150.0);
+                let list_h = (state.topic_blacklist.len() as f32 * 26.0 - 2.0).clamp(24.0, 150.0);
+                // 按索引借用渲染；点击帧才移除并落盘
+                let mut removed = None;
                 ui.scroll().w_fill().h(list_h).gap(2.0).children(|ui| {
-                    for pattern in patterns {
+                    for (i, pattern) in state.topic_blacklist.iter().enumerate() {
                         ui.row().w_fill().items_center().gap(8.0).children(|ui| {
                             ui.row().w_fill().items_center().children(|ui| {
-                                ui.text(pattern.clone()).truncate();
+                                ui.text(pattern).truncate();
                             });
                             if ui.button("移除").ghost().small().clicked() {
-                                crate::blacklist::remove(&mut state.topic_blacklist, &pattern);
-                                save_subscribe_config(state);
+                                removed = Some(i);
                             }
                         });
                     }
                 });
+                if let Some(i) = removed {
+                    // 与 blacklist::remove 等价（精确删除该条），直接按索引移除
+                    state.topic_blacklist.remove(i);
+                    save_subscribe_config(state);
+                }
             }
             ui.row().w_fill().justify_end().children(|ui| {
                 if ui.button("关闭").clicked() {
@@ -798,9 +806,7 @@ fn about_conn_text(state: &AppState) -> String {
         ConnState::Connected if !state.host.is_empty() => {
             format!("已连接 {}:{}", state.host, state.port)
         }
-        ConnState::Connected => "已连接".to_string(),
-        ConnState::Connecting => "连接中".to_string(),
-        ConnState::Disconnected => "未连接".to_string(),
+        _ => state.conn.text().to_string(),
     }
 }
 
@@ -960,7 +966,7 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
         view.param_index = None;
         return;
     }
-    let Some(cmd) = state.commands.get(index).cloned() else {
+    let Some(cmd) = state.commands.get(index) else {
         view.param_index = None;
         return;
     };
@@ -970,23 +976,28 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.column().w_fill().gap(8.0).children(|ui| {
                 let topic_hint = if cmd.topic.is_empty() {
-                    "（使用发布栏当前主题）".to_string()
+                    "（使用发布栏当前主题）"
                 } else {
-                    cmd.topic.clone()
+                    &cmd.topic
                 };
-                ui.text(format!("主题：{topic_hint}"))
+                ui.text(format_args!("主题：{topic_hint}"))
                     .text_size(12.0)
                     .muted();
                 for (i, p) in cmd.params.iter().enumerate() {
+                    // 纯名称参数借用，仅组合框/数字需要格式化（Cow 避免多余拷贝）
                     let hint = match &p.kind {
-                        ParamKind::Combo { options } if options.is_empty() => p.name.clone(),
-                        ParamKind::Combo { options } => {
-                            format!("{}（可选：{}）", p.name, options.join(" / "))
+                        ParamKind::Combo { options } if options.is_empty() => {
+                            std::borrow::Cow::Borrowed(p.name.as_str())
                         }
-                        ParamKind::Number => format!("{}（数字）", p.name),
-                        ParamKind::String => p.name.clone(),
+                        ParamKind::Combo { options } => {
+                            std::borrow::Cow::Owned(format!("{}（可选：{}）", p.name, options.join(" / ")))
+                        }
+                        ParamKind::Number => {
+                            std::borrow::Cow::Owned(format!("{}（数字）", p.name))
+                        }
+                        ParamKind::String => std::borrow::Cow::Borrowed(p.name.as_str()),
                     };
-                    ui.text(hint).text_size(12.0).muted();
+                    ui.text(&hint).text_size(12.0).muted();
                     if let Some(v) = view.param_values.get_mut(i) {
                         let input = ui.text_input(v).small().w_fill();
                         input.placeholder(format!("请输入 {}", p.name));
@@ -1003,6 +1014,10 @@ fn render_param(view: &mut DialogsView, state: &mut AppState, ui: &mut Ui<'_>) {
             });
         });
     if insert {
+        // 借用渲染完毕，动作帧重新借一次（borrowck 友好，零克隆）
+        let Some(cmd) = state.commands.get(index) else {
+            return;
+        };
         let mut vals: HashMap<String, String> = HashMap::new();
         let mut invalid = false;
         for (i, p) in cmd.params.iter().enumerate() {
@@ -1164,14 +1179,4 @@ fn render_command_manage(view: &mut DialogsView, state: &mut AppState, ui: &mut 
             });
         });
     });
-}
-
-/// 连接状态文字（供状态栏复用）。
-#[allow(dead_code)]
-pub fn conn_text(conn: ConnState) -> &'static str {
-    match conn {
-        ConnState::Connected => "已连接",
-        ConnState::Connecting => "连接中",
-        ConnState::Disconnected => "未连接",
-    }
 }

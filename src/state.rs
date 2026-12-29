@@ -79,10 +79,23 @@ pub enum ConnState {
     Connected,
 }
 
+impl ConnState {
+    /// 连接状态文字（状态栏/关于弹窗共用，原三处重复映射收敛于此）
+    pub fn text(self) -> &'static str {
+        match self {
+            ConnState::Connected => "已连接",
+            ConnState::Connecting => "连接中",
+            ConnState::Disconnected => "未连接",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MsgEntry {
     pub id: u64,
-    pub time: String,
+    /// 消息到达时刻；显示/导出时才格式化（`timestamp()`），
+    /// 避免每条消息入队时都分配一次时间字符串
+    pub time: crate::time_util::DateTime,
     pub topic: String,
     pub payload: String,
     pub sent: bool,
@@ -119,6 +132,9 @@ pub struct AppState {
     /// 命令落盘路径（默认 db/commands.json；测试指向临时目录）
     pub commands_path: std::path::PathBuf,
     pub topic_history: Vec<String>,
+    /// 主题历史有未落盘的变更（发布时置脏，UI 按 1s 节流写盘，
+    /// 退出前 flush——原来每次发布都同步写一次盘）
+    pub topic_history_dirty: bool,
     pub payload_history: Vec<String>,
     pub subscribe_all: bool,
     pub subscribe_result: bool,
@@ -166,6 +182,7 @@ impl AppState {
             commands,
             commands_path: std::path::PathBuf::from("db/commands.json"),
             topic_history,
+            topic_history_dirty: false,
             payload_history: Vec::new(),
             subscribe_all,
             subscribe_result,
@@ -240,7 +257,7 @@ impl AppState {
     /// 收到/发出一条消息（sent=true 时计入发送并做回声过滤由调用方决定）
     pub fn push_entry(&mut self, topic: String, payload: String, sent: bool) {
         let payload = truncate_payload(payload);
-        let time = crate::time_util::now_local().timestamp();
+        let time = crate::time_util::now_local();
         self.next_id += 1;
         self.payload_bytes += payload.len();
         self.entries.push_back(MsgEntry {
